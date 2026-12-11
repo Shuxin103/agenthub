@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Build & packaging outputs
+dist/
+dist-electron/
+release/
+
+# Logs & OS junk
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Local env, secrets & database files
+.env
+.env.*
+*.sqlite
+*.db
+.vault-key

@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.25);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.45);
+  }
+}
+
+.titlebar-drag {
+  -webkit-app-region: drag;
+}
+
+.titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+@layer base {
+  :root { color-scheme: dark; }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --color-slate-950: #f6f8fb;
+      --color-slate-900: #ffffff;
+      --color-slate-800: #e8edf5;
+      --color-slate-700: #cbd5e2;
+      --color-slate-600: #acb9cd;
+      --color-slate-500: #53637b;
+      --color-slate-400: #45556d;
+      --color-slate-300: #34455d;
+      --color-slate-200: #25344c;
+      --color-slate-100: #16243a;
+      --color-indigo-200: #362780;
+      --color-indigo-300: #4338a5;
+      --color-indigo-400: #4f46ae;
+      --color-amber-200: #713b09;
+      --color-amber-300: #763e09;
+      --color-amber-400: #86480a;
+      --color-emerald-200: #075239;
+      --color-emerald-300: #075b40;
+      --color-emerald-400: #086447;
+      --color-emerald-600: #047453;
+      --color-rose-200: #861736;
+      --color-rose-300: #a01842;
+      --color-rose-400: #ad244c;
+      --color-sky-200: #0c466e;
+      --color-sky-300: #075786;
+      --color-sky-400: #0c6394;
+      --color-sky-600: #07699d;
+    }
+  }
+}
+
+@layer utilities {
+  @media (prefers-color-scheme: light) {
+    .text-slate-600 { color: #53637b; }
+    .hover\:text-white:hover { color: var(--color-slate-100); }
+  }
+}
