@@ -9,6 +9,7 @@ import {
 } from './registry/agents';
 import { readExistingMcpEntries, type McpPatchTarget } from './mcp_patcher';
 import { readSkillMetadataSync } from './skill_validator';
+import { sanitizeSlug } from './sources';
 
 const execFileAsync = promisify(execFile);
 
@@ -74,8 +75,11 @@ export function scanUnmanagedAssetsInAgents(params: {
   }>;
   hubActiveRoot: string;
   managedTargets: Set<string>;
+  computeDirectoryHash?: (dir: string) => string;
 }): DiscoveredAssetDto[] {
   const skillMap = new Map<string, DiscoveredAssetDto>();
+  const skillByResolvedPath = new Map<string, DiscoveredAssetDto>();
+  const skillByContentKey = new Map<string, DiscoveredAssetDto>();
   const mcpMap = new Map<string, DiscoveredAssetDto>();
   const ruleMap = new Map<string, DiscoveredAssetDto>();
   const absHubActive = path.resolve(params.hubActiveRoot);
@@ -124,8 +128,20 @@ export function scanUnmanagedAssetsInAgents(params: {
           continue;
         }
         const meta = readSkillMetadataSync(full, slug);
-        const key = `skill:${resolvedPath}`;
-        const existing = skillMap.get(key);
+        const dirHash = params.computeDirectoryHash ? params.computeDirectoryHash(resolvedPath) : '';
+        const contentKey = dirHash ? `skill:content:${sanitizeSlug(slug)}:${dirHash}` : null;
+        const pathExisting = skillByResolvedPath.get(resolvedPath);
+        const contentExisting =
+          !pathExisting && contentKey
+            ? skillByContentKey.get(contentKey)
+            : undefined;
+        // 同一个 Agent 内不要跨路径合并，只合并不同 Agent 下的同内容物理副本
+        const existing =
+          pathExisting ??
+          (contentExisting && !contentExisting.foundInAgents.some((a) => a.agentId === agent.id)
+            ? contentExisting
+            : undefined);
+
         if (existing) {
           existing.foundInAgents.push({
             agentId: agent.id,
@@ -133,8 +149,10 @@ export function scanUnmanagedAssetsInAgents(params: {
             sourcePath: full,
             isSymlink, resolvedPath,
           });
+          skillByResolvedPath.set(resolvedPath, existing);
         } else {
-          skillMap.set(key, {
+          const key = `skill:${resolvedPath}`;
+          const item: DiscoveredAssetDto = {
             id: key,
             kind: 'skill',
             slug,
@@ -148,7 +166,12 @@ export function scanUnmanagedAssetsInAgents(params: {
                 isSymlink, resolvedPath,
               },
             ],
-          });
+          };
+          skillMap.set(key, item);
+          skillByResolvedPath.set(resolvedPath, item);
+          if (contentKey && !skillByContentKey.has(contentKey)) {
+            skillByContentKey.set(contentKey, item);
+          }
         }
       }
     }

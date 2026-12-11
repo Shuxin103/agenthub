@@ -446,6 +446,8 @@ export interface AppSettingsDto {
   autoCheckUpdatesHours: number;
   checkMcpDaily?: boolean;
   lastDailyMcpCheck?: string;
+  monthlyAutoBackup?: boolean;
+  lastMonthlyBackupAt?: string;
   keepVersionHistory: number;
   autoInstallSkillDeps: boolean;
   backupRepository?: { url: string; branch: string };
@@ -791,4 +793,57 @@ export interface GitHubMcpRepoInspectDto {
   candidates: GitHubMcpCandidateDto[];
   readmeContent: string;
   readmeUrl: string;
+}
+
+export type SkillDuplicateKind = 'exact_content' | 'same_source' | 'same_name_diff_content';
+
+export interface SkillDuplicateMemberDto {
+  assetId: string;
+  slug: string;
+  displayName: string;
+  sourceType: SourceType;
+  sourceUrl: string | null;
+  sourceSubpath: string | null;
+  contentHash: string;
+  isDirty: boolean;
+  updatedAt: string;
+  bindings: Array<{
+    agentId: string;
+    targetPath: string;
+    linkMode: 'symlink' | 'junction' | 'copy_sync' | 'config_patch';
+    status: 'active' | 'broken' | 'conflict' | 'dirty';
+  }>;
+  recommendedPrimary: boolean;
+}
+
+export interface SkillDuplicateGroupDto {
+  id: string;
+  kind: SkillDuplicateKind;
+  baseName: string;
+  reason: string;
+  recommendedPrimaryId: string;
+  members: SkillDuplicateMemberDto[];
+  inheritedSourceUrl?: string | null;
+}
+
+export interface ScanDuplicateSkillsResponse {
+  totalSkills: number;
+  groups: SkillDuplicateGroupDto[];
+  exactGroupCount: number;
+  sameSourceGroupCount: number;
+  diffContentGroupCount: number;
+  redundantCount: number;
+}
+
+export interface MergeDuplicateSkillPlan {
+  primaryAssetId: string;
+  duplicateAssetIds: string[];
+}
+
+export interface MergeDuplicateSkillsResult {
+  mergedGroups: number;
+  removedSkills: number;
+  repointedBindings: number;
+  inheritedSources: number;
+  errors: string[];
 }

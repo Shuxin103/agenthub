@@ -22,6 +22,7 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let service: AgentHubService | null = null;
 let dailyMcpTimer: ReturnType<typeof setInterval> | undefined;
+let monthlyBackupRunning = false;
 
 async function checkDailyMcps() {
   if (!service) return;
@@ -32,6 +33,18 @@ async function checkDailyMcps() {
     }
   } catch (error) {
     console.error('Daily MCP check failed:', (error as Error).message);
+  }
+}
+
+async function checkMonthlyBackup() {
+  if (!service || monthlyBackupRunning) return;
+  monthlyBackupRunning = true;
+  try {
+    await service.runMonthlyBackupIfDue(false);
+  } catch (error) {
+    console.error('Monthly backup failed:', (error as Error).message);
+  } finally {
+    monthlyBackupRunning = false;
   }
 }
 
@@ -151,6 +164,8 @@ function registerIpcHandlers(svc: AgentHubService): void {
   handle('skills:discoverAlignmentHints', () => svc.discoverSkillAlignmentHints());
   handle('skills:previewAlignment', (req) => svc.previewGitHubSkillAlignment(req));
   handle('skills:applyAlignment', (items) => svc.applyGitHubSkillAlignment(items));
+  handle('skills:scanDuplicates', () => svc.scanDuplicateSkills());
+  handle('skills:mergeDuplicates', (plans) => svc.mergeDuplicateSkills(plans));
   handle('skills:setSource', (req) => svc.setSkillSource(req));
   handle('skills:list', () => svc.listSkillsResponsive());
   handle('skills:readMarkdown', (assetId: string) => svc.readSkillMarkdown(assetId));
@@ -259,6 +274,7 @@ function registerIpcHandlers(svc: AgentHubService): void {
     const error = await shell.openPath(directory);
     if (error) throw new Error(error);
   });
+  handle('backups:runMonthlyNow', () => svc.runMonthlyBackupIfDue(true));
   handle('profile:setRepository', (repo) => svc.setBackupRepository(repo));
   handle('profile:testRepository', (repo) => svc.testBackupRepository(repo));
   handle('profile:openGithubSetup', async (kind: 'repository' | 'token') => {
@@ -358,8 +374,12 @@ app.whenReady().then(async () => {
   registerIpcHandlers(service);
   createWindow();
   createTray();
-  dailyMcpTimer = setInterval(checkDailyMcps, 5 * 60_000);
+  dailyMcpTimer = setInterval(() => {
+    void checkDailyMcps();
+    void checkMonthlyBackup();
+  }, 5 * 60_000);
   void checkDailyMcps();
+  void checkMonthlyBackup();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

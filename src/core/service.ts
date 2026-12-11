@@ -40,11 +40,14 @@ import type {
   McpHealthResultDto,
   McpItemDto,
   McpSchemaAdapter,
+  MergeDuplicateSkillPlan,
+  MergeDuplicateSkillsResult,
   OperationLogDto,
   ProfileLockfile,
   RestoreAgentResult,
   RuleItemDto,
   SaveRuleRequest,
+  ScanDuplicateSkillsResponse,
   SkillAlignmentHintsDto,
   SkillAlignmentPreviewDto,
   SkillAlignmentPreviewRequest,
@@ -102,6 +105,10 @@ import {
   discoverLocalAlignmentHints,
   previewGitHubSkillAlignment,
 } from './skill_alignment';
+import {
+  buildSkillDuplicateGroups,
+  type SkillDedupeCandidate,
+} from './skill_dedupe';
 import {
   inspectGitHubMcpRepo,
   searchGitHubMcps,
@@ -787,6 +794,7 @@ export class AgentHubService {
       })),
       hubActiveRoot: path.join(this.store.paths.root, 'active'),
       managedTargets,
+      computeDirectoryHash: (dir) => this.store.computeDirectoryHash(dir, 'en-US'),
     });
   }
 
@@ -796,9 +804,21 @@ export class AgentHubService {
     const errors: string[] = [];
 
     const checkedSources = new Map<string, string>();
-    const previousImports = new Map(this.db.listAssets('skill')
+    const checkedHashes = new Map<string, string>();
+    const existingSkills = this.db.listAssets('skill');
+    const previousImports = new Map(existingSkills
       .filter((asset) => asset.source_type === 'imported' && asset.source_url)
       .map((asset) => [asset.source_url!, asset.id]));
+    const existingByHash = new Map<string, string>();
+    for (const asset of existingSkills) {
+      const curVer = asset.current_version_id ? this.db.getVersion(asset.current_version_id) : null;
+      if (!curVer) continue;
+      const storeDir = this.store.resolveStoreRelPath(curVer.store_rel_path);
+      if (fs.existsSync(storeDir)) {
+        const h = this.store.computeDirectoryHash(storeDir, 'en-US');
+        if (h && !existingByHash.has(h)) existingByHash.set(h, asset.id);
+      }
+    }
     for (const dec of decisions) {
       if ((adoptedCount + skippedCount + errors.length) % 20 === 0) await yieldTurn();
       if (dec.action === 'skip') {
@@ -811,14 +831,24 @@ export class AgentHubService {
           const primary = this.assertAgentPermission(dec.primaryAgentId, 'skill');
           const slug = sanitizeSlug(dec.slug);
           const source = fs.realpathSync(dec.sourcePath);
+          const sourceHash = this.store.computeDirectoryHash(source, 'en-US');
           const selectedEntries = dec.entries ?? [{ agentId: primary.id, sourcePath: dec.sourcePath }];
           const editors = new Set<string>();
           const locations = selectedEntries.map((entry) => {
             if (!dec.bindAgentIds.includes(entry.agentId)) throw new Error('发现未选中的挂载');
             const agent = this.assertAgentPermission(entry.agentId, 'skill');
             const name = path.basename(entry.sourcePath);
-            if (!agent.effectiveSkillsPath || path.resolve(entry.sourcePath) !== path.resolve(agent.effectiveSkillsPath, name)
-                || fs.realpathSync(entry.sourcePath) !== source || (entry.resolvedPath && entry.resolvedPath !== source)) {
+            if (!agent.effectiveSkillsPath || path.resolve(entry.sourcePath) !== path.resolve(agent.effectiveSkillsPath, name)) {
+              throw new Error('Skill 源目录已变化，请重新扫描');
+            }
+            const entryResolved = fs.realpathSync(entry.sourcePath);
+            if (entry.resolvedPath && entryResolved !== entry.resolvedPath) {
+              throw new Error('Skill 源目录已变化，请重新扫描');
+            }
+            const sameSource =
+              entryResolved === source ||
+              (Boolean(sourceHash) && this.store.computeDirectoryHash(entryResolved, 'en-US') === sourceHash);
+            if (!sameSource) {
               throw new Error('Skill 源目录已变化，请重新扫描');
             }
             if (editors.has(agent.id)) throw new Error(`${agent.name} 存在多个同源入口，请先选择一个入口`);
@@ -827,12 +857,15 @@ export class AgentHubService {
           });
           if (!locations.some((entry) => entry.agentId === primary.id)) throw new Error('缺少主入口');
           if (!findSkillMd(source)) throw new Error('Skill 来源目录缺少 SKILL.md');
-          let assetId = checkedSources.get(source) ?? previousImports.get(source);
+          let assetId =
+            checkedSources.get(source) ??
+            previousImports.get(source) ??
+            (sourceHash ? checkedHashes.get(sourceHash) ?? existingByHash.get(sourceHash) : undefined);
           if (assetId) {
             const saved = this.db.getAsset(assetId);
             const active = saved && this.store.getActivePath('skill', saved.slug);
             if (!active || !fs.existsSync(active)
-                || this.store.computeDirectoryHash(fs.realpathSync(active)) !== this.store.computeDirectoryHash(source)) {
+                || this.store.computeDirectoryHash(fs.realpathSync(active), 'en-US') !== sourceHash) {
               assetId = undefined;
             }
           }
@@ -845,6 +878,7 @@ export class AgentHubService {
             this.db.updateAsset(assetId, { source_type: 'imported' });
           }
           checkedSources.set(source, assetId);
+          if (sourceHash) checkedHashes.set(sourceHash, assetId);
           for (const location of locations) {
             try {
               const receipt = this.toggleSkillBinding({ assetId, agentId: location.agentId, enabled: true,
@@ -1058,6 +1092,211 @@ export class AgentHubService {
     });
 
     return { updatedCount, failed };
+  }
+
+  // ==================== Skills 去重整理 ====================
+
+  async scanDuplicateSkills(): Promise<ScanDuplicateSkillsResponse> {
+    const rows = this.db.listAssets('skill');
+    const agentIds = this.db.listAgents().map((a) => a.id);
+    const candidates: SkillDedupeCandidate[] = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      if (i > 0 && i % 30 === 0) await yieldTurn();
+      const row = rows[i];
+      const versions = this.db.listVersions(row.id);
+      const curVer = versions.find((v) => v.id === row.current_version_id) ?? versions[0] ?? null;
+      const activePath = this.store.getActivePath('skill', row.slug);
+
+      let canonicalHash = '';
+      let isDirty = false;
+      if (curVer) {
+        const storeDir = this.store.resolveStoreRelPath(curVer.store_rel_path);
+        if (fs.existsSync(storeDir)) {
+          canonicalHash = this.store.computeDirectoryHash(storeDir, 'en-US');
+          isDirty = !this.store.matchesDirectoryHash(storeDir, curVer.content_hash);
+        }
+      }
+
+      const bindings = this.db.listBindingsByAsset(row.id).map((b) => ({
+        agentId: b.agent_id,
+        targetPath: b.target_path,
+        linkMode: b.link_mode,
+        status: this.linker.inspectBindingStatus({
+          targetPath: b.target_path,
+          expectedActivePath: activePath,
+          linkMode: b.link_mode,
+          lastSyncedHash: b.last_synced_hash,
+        }),
+      }));
+
+      candidates.push({
+        assetId: row.id,
+        slug: row.slug,
+        displayName: row.display_name,
+        sourceType: row.source_type,
+        sourceUrl: row.source_url,
+        sourceRef: row.source_ref,
+        sourceSubpath: row.source_subpath,
+        canonicalHash,
+        isDirty,
+        updatedAt: row.updated_at,
+        bindings,
+      });
+    }
+
+    return buildSkillDuplicateGroups(candidates, agentIds);
+  }
+
+  async mergeDuplicateSkills(plans: MergeDuplicateSkillPlan[]): Promise<MergeDuplicateSkillsResult> {
+    let mergedGroups = 0;
+    let removedSkills = 0;
+    let repointedBindings = 0;
+    let inheritedSources = 0;
+    const errors: string[] = [];
+
+    const chunkSize = 20;
+    for (let start = 0; start < plans.length; start += chunkSize) {
+      if (start > 0) await yieldTurn();
+      const chunk = plans.slice(start, start + chunkSize);
+
+      this.db.batchWrites(() => {
+        for (const plan of chunk) {
+          const primary = this.db.getAsset(plan.primaryAssetId);
+          if (!primary || primary.kind !== 'skill') {
+            errors.push(`主 Skill 不存在 (${plan.primaryAssetId})`);
+            continue;
+          }
+          const primaryActivePath = this.store.getActivePath('skill', primary.slug);
+          if (!fs.existsSync(primaryActivePath)) {
+            errors.push(`主 Skill「${primary.slug}」激活目录不存在，已跳过`);
+            continue;
+          }
+
+          const dupIds = [...new Set(plan.duplicateAssetIds)].filter((id) => id !== primary.id);
+          if (dupIds.length === 0) continue;
+
+          let groupMergedAny = false;
+          let primaryHasRemote =
+            (primary.source_type === 'github' || primary.source_type === 'git') &&
+            Boolean(primary.source_url?.trim());
+
+          for (const dupId of dupIds) {
+            const dup = this.db.getAsset(dupId);
+            if (!dup || dup.kind !== 'skill') continue;
+
+            try {
+              const dupActivePath = this.store.getActivePath('skill', dup.slug);
+              const dupBindings = this.db.listBindingsByAsset(dup.id);
+
+              // 权限守卫：若某副本挂载在已停管 Agent 上，禁止擅自改写该 Agent 目录
+              const blockedBinding = dupBindings.find((b) => !this.canSync(b, 'skill'));
+              if (blockedBinding) {
+                errors.push(
+                  `「${dup.slug}」挂载在未开启 Skills 纳管权限的 ${blockedBinding.agent_id}，已跳过合并`
+                );
+                continue;
+              }
+
+              // 若主项缺少远端上游而副本已有上游来源，自动继承
+              if (
+                !primaryHasRemote &&
+                (dup.source_type === 'github' || dup.source_type === 'git') &&
+                dup.source_url?.trim()
+              ) {
+                this.db.updateAsset(primary.id, {
+                  source_type: dup.source_type,
+                  source_url: dup.source_url,
+                  source_ref: dup.source_ref,
+                  source_subpath: dup.source_subpath,
+                });
+                primaryHasRemote = true;
+                inheritedSources++;
+              }
+
+              // 将副本的每个 Agent 软链/副本原子重指到主 Skill 的 activePath
+              for (const b of dupBindings) {
+                const existingOnPrimary = this.db.getBinding(
+                  primary.id,
+                  b.agent_id,
+                  b.scope,
+                  b.project_root
+                );
+                if (existingOnPrimary) {
+                  if (path.resolve(b.target_path) !== path.resolve(existingOnPrimary.target_path)) {
+                    this.linker.unbindDirectoryFromAgent({
+                      targetPath: b.target_path,
+                      expectedActivePath: dupActivePath,
+                      linkMode: b.link_mode,
+                      materializeBeforeUnbind: false,
+                      lastSyncedHash: b.last_synced_hash,
+                    });
+                  }
+                  this.db.deleteBinding(dup.id, b.agent_id, b.scope, b.project_root);
+                  continue;
+                }
+
+                const repointed = this.linker.repointDirectoryBinding({
+                  targetPath: b.target_path,
+                  oldActivePath: dupActivePath,
+                  newActivePath: primaryActivePath,
+                  linkMode:
+                    b.link_mode === 'copy_sync'
+                      ? 'copy_sync'
+                      : b.link_mode === 'junction'
+                        ? 'junction'
+                        : 'symlink',
+                  lastSyncedHash: b.last_synced_hash,
+                });
+
+                this.db.deleteBinding(dup.id, b.agent_id, b.scope, b.project_root);
+                this.db.upsertBinding({
+                  assetId: primary.id,
+                  agentId: b.agent_id,
+                  scope: b.scope,
+                  projectRoot: b.project_root,
+                  targetPath: b.target_path,
+                  linkMode: repointed.actualMode,
+                  lastSyncedHash: repointed.syncedHash,
+                  originalState: b.original_state,
+                  previousFileHash: b.previous_file_hash,
+                  status: 'active',
+                });
+                repointedBindings++;
+              }
+
+              // 清理副本 active 软链、store 目录与数据库记录
+              if (this.store.existsLstat(dupActivePath)) {
+                fs.unlinkSync(dupActivePath);
+              }
+              this.store.removeDirSafe(path.join(this.store.paths.storeSkills, dup.slug));
+              this.db.deleteAsset(dup.id);
+              removedSkills++;
+              groupMergedAny = true;
+            } catch (err) {
+              errors.push(`合并「${dup.slug}」→「${primary.slug}」失败：${(err as Error).message}`);
+            }
+          }
+
+          if (groupMergedAny) mergedGroups++;
+        }
+      });
+    }
+
+    this.db.addLog({
+      action: 'dedupe_skills',
+      targetSummary: `去重合并 ${mergedGroups} 组（清理 ${removedSkills} 个重复副本，迁移 ${repointedBindings} 个 Agent 绑定）`,
+      success: errors.length === 0,
+      detail: errors.length > 0 ? { errors } : undefined,
+    });
+
+    return {
+      mergedGroups,
+      removedSkills,
+      repointedBindings,
+      inheritedSources,
+      errors,
+    };
   }
 
   // ==================== Skills 完整管理 ====================
@@ -2155,6 +2394,7 @@ export class AgentHubService {
       current_version_id: versionId, mcp_config_json: JSON.stringify(next),
       latest_remote_ver: prepared.label, update_available: 0,
     });
+    this.pruneOldVersions(asset.id, versionId, this.store.readSettings().keepVersionHistory);
     return { ok: true, assetId: asset.id, newVersion: prepared.label, message: `已安装 MCP ${prepared.label}` };
   }
 
@@ -3342,6 +3582,7 @@ export class AgentHubService {
     onboardingCompleted?: boolean;
     autoCheckUpdatesHours?: number;
     checkMcpDaily?: boolean;
+    monthlyAutoBackup?: boolean;
     keepVersionHistory?: number;
     autoInstallSkillDeps?: boolean;
     githubToken?: string | null;
@@ -3375,6 +3616,88 @@ export class AgentHubService {
 
   listBackups(): BackupEntryDto[] {
     return this.store.listBackups();
+  }
+
+  /**
+   * 每月（30 天）自动整库压缩备份：将 db.sqlite、settings.json 与 store/ 归档至自动快照目录，并自动清理超过 3 份的旧月度备份
+   */
+  async runMonthlyBackupIfDue(force = false): Promise<{
+    ran: boolean;
+    backupPath?: string;
+    skippedReason?: string;
+  }> {
+    const settings = this.store.readSettings();
+    if (!force && settings.monthlyAutoBackup === false) {
+      return { ran: false, skippedReason: 'disabled' };
+    }
+    const intervalMs = 30 * 24 * 60 * 60 * 1000;
+    if (!force && settings.lastMonthlyBackupAt) {
+      const elapsed = Date.now() - Date.parse(settings.lastMonthlyBackupAt);
+      if (Number.isFinite(elapsed) && elapsed < intervalMs) {
+        return { ran: false, skippedReason: 'not_due' };
+      }
+    }
+
+    const rawRootDir = settings.snapshotDirectory ?? this.store.paths.backups;
+    fs.mkdirSync(rawRootDir, { recursive: true });
+    const rootDir = fs.realpathSync(rawRootDir);
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const rand = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
+    const backupFolder = path.join(rootDir, `${ts}_monthly_full-${rand}`);
+    fs.mkdirSync(backupFolder, { recursive: true });
+
+    const archivePath = path.join(backupFolder, 'agenthub-monthly-backup.tar.gz');
+    const entriesToPack = ['db.sqlite', 'settings.json', 'store'].filter((name) =>
+      fs.existsSync(path.join(this.store.paths.root, name))
+    );
+
+    try {
+      if (entriesToPack.length > 0) {
+        await execFileAsync(
+          'tar',
+          ['-czf', archivePath, '--exclude=.DS_Store', '-C', this.store.paths.root, ...entriesToPack],
+          { timeout: 180_000 }
+        );
+      }
+      const manifest = {
+        type: 'monthly_full',
+        createdAt: new Date().toISOString(),
+        skillsCount: this.db.listAssets('skill').length,
+        mcpsCount: this.db.listAssets('mcp').length,
+        rulesCount: this.db.listAssets('rule').length,
+        archive: path.basename(archivePath),
+        archiveBytes: fs.existsSync(archivePath) ? fs.statSync(archivePath).size : 0,
+      };
+      fs.writeFileSync(path.join(backupFolder, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+    } catch (error) {
+      fs.rmSync(backupFolder, { recursive: true, force: true });
+      throw error;
+    }
+
+    // 仅保留最近 3 份月度整库备份，防止长期占用过多磁盘
+    try {
+      const monthlyDirs = fs
+        .readdirSync(rootDir, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && /^\d{4}-\d{2}-\d{2}T.*_monthly_full-[A-Za-z0-9]{6}$/.test(e.name))
+        .map((e) => e.name)
+        .sort((a, b) => b.localeCompare(a));
+      for (const stale of monthlyDirs.slice(3)) {
+        fs.rmSync(path.join(rootDir, stale), { recursive: true, force: true });
+      }
+    } catch {
+      // ignore pruning error
+    }
+
+    const now = new Date().toISOString();
+    this.store.writeSettings({ lastMonthlyBackupAt: now });
+    this.db.addLog({
+      action: 'monthly_backup',
+      targetSummary: `月度整库备份完成（${path.basename(backupFolder)}）`,
+      backupPath: backupFolder,
+      success: true,
+    });
+
+    return { ran: true, backupPath: backupFolder };
   }
 
   setBackupRepository(repo: ProfileRepository & { token?: string | null }): AppSettingsDto {

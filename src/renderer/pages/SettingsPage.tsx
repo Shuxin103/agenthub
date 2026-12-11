@@ -13,6 +13,7 @@ export const SettingsPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [changingTheme, setChangingTheme] = useState(false);
   const [changingSnapshotDirectory, setChangingSnapshotDirectory] = useState(false);
+  const [runningMonthlyBackup, setRunningMonthlyBackup] = useState(false);
 
   async function changeTheme(appearance: Appearance) {
     setChangingTheme(true);
@@ -82,13 +83,55 @@ export const SettingsPage: React.FC = () => {
         </div>
       </fieldset>
 
-      <fieldset disabled={changingSnapshotDirectory} className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-        <legend className="px-1 text-sm font-semibold">自动备份快照</legend>
+      <fieldset disabled={changingSnapshotDirectory || runningMonthlyBackup} className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+        <legend className="px-1 text-sm font-semibold">自动备份快照（含每月整库备份）</legend>
         <div className="break-all font-mono text-xs text-slate-300" aria-label="当前自动快照目录">
           {settings.snapshotDirectory ?? settings.hubRoot + '/backups'}
         </div>
-        <p className="text-xs text-slate-400">新快照保存到所选目录。旧快照仍可在健康体检中查看和恢复。</p>
+        <p className="text-xs text-slate-400">
+          高风险操作前自动快照与每月整库压缩备份（db.sqlite、settings.json、store/，保留最近 3 份月度包）均保存到此目录，可在健康体检中查看。
+        </p>
+        <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-1">
+          <input
+            type="checkbox"
+            checked={settings.monthlyAutoBackup !== false}
+            onChange={async (e) => {
+              try {
+                await api.updateSettings({ monthlyAutoBackup: e.target.checked });
+                await refreshSettings();
+                pushToast('success', e.target.checked ? '已开启每月自动整库备份（每 30 天）' : '已关闭每月自动整库备份');
+              } catch (err) {
+                pushToast('error', (err as Error).message);
+              }
+            }}
+            className="accent-indigo-500"
+          />
+          每月自动整库备份（每 30 天自动打包一次全部 Skills、MCP 与数据库）
+        </label>
+        <div className="text-[11px] text-slate-400">
+          上次整库备份：
+          {settings.lastMonthlyBackupAt
+            ? new Date(settings.lastMonthlyBackupAt).toLocaleString()
+            : '尚未执行（应用运行后将自动触发）'}
+        </div>
         <div className="flex flex-wrap gap-2">
+          <button
+            className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-2 text-xs font-medium text-white disabled:opacity-50"
+            onClick={async () => {
+              setRunningMonthlyBackup(true);
+              try {
+                const res = await api.runMonthlyBackupNow();
+                await refreshSettings();
+                if (res.ran) pushToast('success', `整库备份已完成：${res.backupPath ?? ''}`);
+              } catch (error) {
+                pushToast('error', `备份失败: ${(error as Error).message}`);
+              } finally {
+                setRunningMonthlyBackup(false);
+              }
+            }}
+          >
+            {runningMonthlyBackup ? '正在打包备份...' : '立即整库备份'}
+          </button>
           <button className="rounded-lg bg-slate-800 px-3 py-2 text-xs" onClick={() => changeSnapshotDirectory(false)}>
             更改快照目录
           </button>
@@ -175,6 +218,9 @@ export const SettingsPage: React.FC = () => {
               onChange={(e) => setKeepVersions(Number(e.target.value))}
               className="w-full mt-1.5 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs"
             />
+            <p className="text-[11px] text-slate-500 mt-1">
+              设为 1 时：新版本更新成功后自动删除旧版本（更新失败则保留当前版本）
+            </p>
           </div>
           <div className="flex items-center pt-5">
             <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">

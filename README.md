@@ -36,8 +36,12 @@ A full-stack TypeScript desktop application (**Electron + React 19 + Tailwind CS
    - **GitHub Skills Search**: Search by Skill keyword (GitHub Code Search), repository keyword, or direct `owner/repo` URL, preview `SKILL.md` inline, and install/distribute to selected agents in one click.
    - **Batch Local Skills ↔ GitHub Source Alignment**: Automatically matches local skills missing an upstream URL (via directory name, `.git`, metadata, and known repo indexes), previews confidence scores, and batch-links update sources so future upgrades are one click away.
    - **GitHub MCP Search & Auto-Inspection**: Searches MCP repositories or inspects a pasted GitHub URL directly—automatically extracting `mcpServers` JSON/JSONC blocks from `README.md`, root `package.json` / `pyproject.toml`, and monorepo sub-packages. Detects stdio (`npx`/`uvx`/custom), remote HTTP/SSE endpoints, headers, and secret env placeholders; supports managed isolated install, external install, or prefilling the form for fine-tuning.
-8. **Doctor Health Check & Lockfile Export**:
+8. **Local Skills Deduplication & Source-Level Sharing**:
+   - **One-Click Deduplication**: Scans all managed Skills for 100% identical content, same GitHub/Git upstream with version diffs, or same base name with different content. Merges identical copies into a single shared store directory, atomically repoints all agent symlinks (keeping each agent's original folder name), and automatically inherits GitHub upstream links.
+   - **Deduplicated Takeover at Source**: When adopting unmanaged assets across agents, separate physical copies with identical content are automatically merged into one shared Skill instead of creating duplicated `codex-*` / `opencode-*` entries.
+9. **Doctor Health Check, Monthly Auto-Backup & Lockfile Export**:
    - Detects broken symlinks (Skills / Global Rules), empty directories, unexpanded source packs (nested `SKILL.md`), locale-stable dirty edits, missing secrets, and local runtimes—with one-click repair and `agenthub.lock.json` export (redacting MCP launch args, env values, URLs, and headers).
+   - Supports **Monthly Automatic Full Backups** (archives `db.sqlite`, `settings.json`, and `store/` into a compressed `.tar.gz` every 30 days, keeping the latest 3 monthly archives) and configurable version retention (setting `keepVersionHistory = 1` automatically deletes old Skill & managed MCP versions once an upgrade succeeds).
 
 ---
 

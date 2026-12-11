@@ -320,6 +320,7 @@ export class HubStore {
       appearance: 'system',
       hubRoot: this.paths.root,
       autoCheckUpdatesHours: 6,
+      monthlyAutoBackup: true,
       keepVersionHistory: 3,
       autoInstallSkillDeps: true,
     };

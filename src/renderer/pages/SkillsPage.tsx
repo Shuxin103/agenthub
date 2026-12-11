@@ -6,6 +6,7 @@ import {
   Eye,
   FolderOpen,
   GitBranch,
+  GitMerge,
   Globe,
   History,
   Link2,
@@ -23,6 +24,7 @@ import { Pagination, usePagination } from '../components/Pagination';
 import { BatchUpgradeAction } from '../components/BatchUpgradeAction';
 import { GitHubSkillSearchModal } from '../components/GitHubSkillSearchModal';
 import { SkillAlignmentModal } from '../components/SkillAlignmentModal';
+import { SkillDedupeModal } from '../components/SkillDedupeModal';
 import { SkillDistributionDialog } from '../components/SkillDistributionDialog';
 import { useHubStore } from '../store';
 
@@ -51,6 +53,7 @@ export const SkillsPage: React.FC = () => {
     open: boolean;
     initialRepos?: string[];
   }>({ open: false });
+  const [showDedupeModal, setShowDedupeModal] = useState(false);
 
   function selectSkills(ids: string[], select = true) {
     setSelectedSkills((previous) => {
@@ -277,6 +280,15 @@ export const SkillsPage: React.FC = () => {
             className="rounded-xl bg-slate-800 px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             {selectingSkills ? '退出多选' : '批量分发'}
+          </button>
+
+          <button
+            disabled={skills.length < 2}
+            onClick={() => setShowDedupeModal(true)}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-amber-500/35 text-xs font-medium text-amber-200 flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <GitMerge className="w-3.5 h-3.5 text-amber-400" />
+            去重整理
           </button>
 
           <button
@@ -960,6 +972,14 @@ export const SkillsPage: React.FC = () => {
         onClose={() => setAlignmentModal({ open: false })}
         initialRepos={alignmentModal.initialRepos}
         onAligned={async () => {
+          await Promise.all([refreshSkills(), refreshAgents()]);
+        }}
+      />
+
+      <SkillDedupeModal
+        open={showDedupeModal}
+        onClose={() => setShowDedupeModal(false)}
+        onMerged={async () => {
           await Promise.all([refreshSkills(), refreshAgents()]);
         }}
       />

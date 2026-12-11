@@ -32,11 +32,14 @@ import type {
   LinkMode,
   McpHealthResultDto,
   McpItemDto,
+  MergeDuplicateSkillPlan,
+  MergeDuplicateSkillsResult,
   OperationLogDto,
   ProjectApplyChoice, ProjectChangeDto, ProjectEditorDto, ProjectFileDto, ProjectLinkDto, ProjectPreviewDto,
   ProjectSource, ProjectWorkspaceDto,
   RuleItemDto,
   SaveRuleRequest,
+  ScanDuplicateSkillsResponse,
   SkillAlignmentHintsDto,
   SkillAlignmentPreviewDto,
   SkillAlignmentPreviewRequest,
@@ -99,6 +102,8 @@ export interface AgentHubBridge {
   applyGitHubSkillAlignment(
     items: ApplySkillAlignmentItem[]
   ): Promise<ApplySkillAlignmentResultDto>;
+  scanDuplicateSkills(): Promise<ScanDuplicateSkillsResponse>;
+  mergeDuplicateSkills(plans: MergeDuplicateSkillPlan[]): Promise<MergeDuplicateSkillsResult>;
   setSkillSource(req: SkillSourceRequest): Promise<SkillItemDto>;
   listSkills(): Promise<SkillItemDto[]>;
   readSkillMarkdown(assetId: string): Promise<{ content: string; filePath: string | null }>;
@@ -190,6 +195,7 @@ export interface AgentHubBridge {
     onboardingCompleted?: boolean;
     autoCheckUpdatesHours?: number;
     checkMcpDaily?: boolean;
+    monthlyAutoBackup?: boolean;
     keepVersionHistory?: number;
     autoInstallSkillDeps?: boolean;
     githubToken?: string | null;
@@ -201,6 +207,7 @@ export interface AgentHubBridge {
   chooseSnapshotDirectory(): Promise<boolean>;
   resetSnapshotDirectory(): Promise<void>;
   openSnapshotDirectory(): Promise<void>;
+  runMonthlyBackupNow(): Promise<{ ran: boolean; backupPath?: string; skippedReason?: string }>;
   setBackupRepository(repo: { url: string; branch: string; token?: string | null }): Promise<AppSettingsDto>;
   testBackupRepository(repo: { url: string; branch: string }): Promise<void>;
   openGithubSetup(kind: 'repository' | 'token'): Promise<void>;

@@ -177,6 +177,76 @@ export class LinkEngine {
   }
 
   /**
+   * 原子重指已有 Skill 绑定到新的 activePath（用于重复 Skill 合并，不产生多余冲突备份）
+   */
+  repointDirectoryBinding(params: {
+    targetPath: string;
+    oldActivePath: string;
+    newActivePath: string;
+    linkMode: 'symlink' | 'junction' | 'copy_sync';
+    lastSyncedHash?: string | null;
+  }): {
+    actualMode: 'symlink' | 'junction' | 'copy_sync';
+    syncedHash: string | null;
+    backupPath: string | null;
+  } {
+    const { targetPath, oldActivePath, newActivePath, linkMode } = params;
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    const absOld = path.resolve(oldActivePath);
+    const absNew = path.resolve(newActivePath);
+    let backupPath: string | null = null;
+
+    if (linkMode !== 'copy_sync') {
+      if (this.store.existsLstat(targetPath)) {
+        const stat = fs.lstatSync(targetPath);
+        if (stat.isSymbolicLink()) {
+          const curTarget = path.resolve(path.dirname(targetPath), fs.readlinkSync(targetPath));
+          if (curTarget === absNew) {
+            return {
+              actualMode: process.platform === 'win32' ? 'junction' : 'symlink',
+              syncedHash: this.store.computeDirectoryHash(absNew),
+              backupPath: null,
+            };
+          }
+          if (curTarget !== absOld) {
+            backupPath = this.store.backupPath(targetPath, `merge_conflict_${path.basename(targetPath)}`);
+          }
+        } else {
+          backupPath = this.store.backupPath(targetPath, `merge_conflict_${path.basename(targetPath)}`);
+        }
+      }
+      const actualMode = this.replaceTarget(targetPath, (staged) => this.createDirLink(absNew, staged));
+      return {
+        actualMode,
+        syncedHash: this.store.computeDirectoryHash(absNew),
+        backupPath,
+      };
+    }
+
+    // copy_sync 模式：内容已一致则直接复用，否则先备份再同步新内容
+    const newHash = this.store.computeDirectoryHash(absNew);
+    if (this.store.existsLstat(targetPath)) {
+      const stat = fs.lstatSync(targetPath);
+      if (stat.isDirectory() && !stat.isSymbolicLink() && this.store.computeDirectoryHash(targetPath) === newHash) {
+        return {
+          actualMode: 'copy_sync',
+          syncedHash: this.store.copyStateHash(targetPath),
+          backupPath: null,
+        };
+      }
+      backupPath = this.store.backupPath(targetPath, `merge_conflict_${path.basename(targetPath)}`);
+    }
+    this.replaceTarget(targetPath, (staged) => {
+      fs.cpSync(fs.realpathSync(absNew), staged, { recursive: true, verbatimSymlinks: true });
+    });
+    return {
+      actualMode: 'copy_sync',
+      syncedHash: this.store.copyStateHash(targetPath),
+      backupPath,
+    };
+  }
+
+  /**
    * 解绑（移除软链或受管副本）
    */
   unbindDirectoryFromAgent(params: {

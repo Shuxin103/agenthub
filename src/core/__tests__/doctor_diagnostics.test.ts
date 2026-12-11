@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HubStore } from '../store';
 import { inspectSkillDirLayout } from '../skill_validator';
+import { AgentHubService } from '../service';
 
 const tempDirs: string[] = [];
 
@@ -71,5 +72,28 @@ describe('Directory hash stability & Skill layout inspection', () => {
       status: 'missing_skill_md',
       nestedPaths: [],
     });
+  });
+
+  it('3. runs monthly full backup when due, skips within 30 days, and lists archive in backups', async () => {
+    const root = mkTmp();
+    const svc = await AgentHubService.create({
+      hubRoot: path.join(root, 'hub'),
+      platformEnv: { homeDir: path.join(root, 'home'), platform: 'darwin' },
+    });
+    try {
+      const first = await svc.runMonthlyBackupIfDue(false);
+      expect(first.ran).toBe(true);
+      expect(first.backupPath).toBeTruthy();
+      expect(fs.existsSync(path.join(first.backupPath!, 'agenthub-monthly-backup.tar.gz'))).toBe(true);
+      expect(fs.existsSync(path.join(first.backupPath!, 'manifest.json'))).toBe(true);
+
+      const second = await svc.runMonthlyBackupIfDue(false);
+      expect(second.ran).toBe(false);
+      expect(second.skippedReason).toBe('not_due');
+
+      expect(svc.listBackups().some((b) => b.fullPath === first.backupPath)).toBe(true);
+    } finally {
+      svc.close();
+    }
   });
 });
