@@ -318,7 +318,7 @@ describe('AgentHub Core Engine (TypeScript)', () => {
 
   it('6. manages global CLAUDE.md and AGENTS.md with permission guard, conflict backup, atomic save, rollback & Doctor repair', async () => {
     const defaults = service.ensureDefaultGlobalRules();
-    expect(defaults.map((r) => r.slug)).toEqual(expect.arrayContaining(['claude-md', 'agents-md']));
+    expect(defaults.map((r) => r.slug)).toEqual(expect.arrayContaining(['claude-md', 'agents-md', 'gemini-md']));
 
     const claudeRule = defaults.find((r) => r.slug === 'claude-md')!;
     const agentsRule = defaults.find((r) => r.slug === 'agents-md')!;

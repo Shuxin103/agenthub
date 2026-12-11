@@ -18,7 +18,10 @@ export interface HubPaths {
   backups: string;
 }
 
-type StoredSettings = Omit<AppSettingsDto, 'githubTokenSet' | 'backupGithubTokenSet'> & { snapshotHistory?: string[] };
+type StoredSettings = Omit<AppSettingsDto, 'githubTokenSet' | 'backupGithubTokenSet'> & {
+  snapshotHistory?: string[];
+  defaultGeminiRuleSeeded?: boolean;
+};
 
 const IGNORED_NAMES = new Set(['.git', '.DS_Store', 'node_modules', '.venv', '__pycache__', '.pytest_cache']);
 
@@ -192,6 +195,47 @@ export class HubStore {
 
   listBackups(): BackupEntryDto[] {
     return this.describeBackups(this.backupFolders());
+  }
+
+  deleteBackups(paths: string[]): {
+    deleted: number;
+    freedBytes: number;
+    failed: Array<{ path: string; error: string }>;
+  } {
+    const allowedRoots = new Set(this.backupRoots());
+    const uniquePaths = [...new Set(paths.filter((p) => typeof p === 'string' && p.trim().length > 0))];
+    let deleted = 0;
+    let freedBytes = 0;
+    const failed: Array<{ path: string; error: string }> = [];
+
+    for (const rawPath of uniquePaths) {
+      try {
+        if (!this.existsLstat(rawPath)) {
+          failed.push({ path: rawPath, error: '快照目录已不存在' });
+          continue;
+        }
+        const stat = fs.lstatSync(rawPath);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          failed.push({ path: rawPath, error: '目标不是有效的备份快照目录' });
+          continue;
+        }
+        const resolved = fs.realpathSync(rawPath);
+        const parent = path.dirname(resolved);
+        const base = path.basename(resolved);
+        if (!allowedRoots.has(parent) || !/^\d{4}-\d{2}-\d{2}T.*_.+-[A-Za-z0-9]{6}$/.test(base)) {
+          failed.push({ path: rawPath, error: '路径不在允许的自动快照目录范围内' });
+          continue;
+        }
+        const sizeBytes = this.computeDirSize(resolved);
+        fs.rmSync(resolved, { recursive: true, force: true });
+        deleted++;
+        freedBytes += sizeBytes;
+      } catch (err) {
+        failed.push({ path: rawPath, error: (err as Error).message });
+      }
+    }
+
+    return { deleted, freedBytes, failed };
   }
 
   listBackupPage(request?: PageRequest): PageResult<BackupEntryDto> {

@@ -183,9 +183,9 @@ export const RulesPage: React.FC = () => {
       {/* 顶栏 */}
       <div className="flex items-center justify-between flex-wrap gap-3 shrink-0">
         <div>
-          <h1 className="text-xl font-semibold">全局指令中心（CLAUDE.md / AGENTS.md）</h1>
+          <h1 className="text-xl font-semibold">全局指令中心（CLAUDE.md / AGENTS.md / GEMINI.md）</h1>
           <p className="text-xs text-slate-400 mt-1">
-            集中维护全局 CLAUDE.md、AGENTS.md 及自定义系统指令，通过两级文件软链接实时同步到各 Agent（支持多 Agent 共享同一份指令与历史回滚）
+            集中维护全局 CLAUDE.md、AGENTS.md、GEMINI.md 及自定义系统指令，通过两级文件软链接实时同步到各 Agent（支持多 Agent 共享同一份指令与历史回滚）
           </p>
         </div>
         <button
@@ -200,7 +200,7 @@ export const RulesPage: React.FC = () => {
       {managedRuleAgents.length === 0 && (
         <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between shrink-0">
           <div className="text-xs text-amber-200">
-            你尚未开启任何软件的「全局指令 (CLAUDE.md / AGENTS.md)」控制权。请前往 Agents 页面勾选需要同步软链接的软件。
+            你尚未开启任何软件的「全局指令 (CLAUDE.md / AGENTS.md / GEMINI.md)」控制权。请前往 Agents 页面勾选需要同步软链接的软件。
           </div>
           <button
             onClick={() => setActiveTab('agents')}

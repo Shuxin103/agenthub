@@ -95,6 +95,7 @@ import {
   fetchSourceIntoStaging,
   parseGitHubUrl,
   sanitizeSlug,
+  type BatchRepoCloneCache,
 } from './sources';
 import {
   discoverGitHubRepoSkills,
@@ -921,7 +922,11 @@ export class AgentHubService {
           if (existing) {
             const current = this.getRule(existing.id);
             const defaultTemplate = current?.versionsCount === 1 && current.content.startsWith(
-              slug === 'claude-md' ? '# Global CLAUDE.md\n\n> 由 AgentHub' : '# Global AGENTS.md\n\n> 由 AgentHub'
+              slug === 'claude-md'
+                ? '# Global CLAUDE.md\n\n> 由 AgentHub'
+                : slug === 'gemini-md'
+                  ? '# Global GEMINI.md\n\n> 由 AgentHub'
+                  : '# Global AGENTS.md\n\n> 由 AgentHub'
             );
             if (current?.bindings.length || (current?.content && !defaultTemplate)) existing = null;
           }
@@ -1793,6 +1798,7 @@ export class AgentHubService {
 
   ensureDefaultGlobalRules(): RuleItemDto[] {
     const existing = this.db.listAssets('rule');
+    const settings = this.store.readSettings();
     if (existing.length === 0) {
       this.createRule({
         slug: 'claude-md',
@@ -1810,6 +1816,29 @@ export class AgentHubService {
         content: `# Global AGENTS.md\n\n> 由 AgentHub 统一托管维护，支持一键软链接分发至多个 AI Coding Agent。\n\n## 全局协作约定\n- 使用中文清晰回复，结论先行，关键路径附可点击链接。\n- 严禁未经确认执行破坏性删除或强推操作。\n- 遇到环境或权限受阻时直接报告原因，不绕过安全边界。\n`,
         bindAgentIds: [],
       });
+      this.createRule({
+        slug: 'gemini-md',
+        displayName: 'GEMINI.md（全局）',
+        description: 'Antigravity / Gemini CLI 全局指令配置（~/.gemini/GEMINI.md），也可一键软链共享给其他 Agent',
+        fileName: 'GEMINI.md',
+        content: `# Global GEMINI.md\n\n> 由 AgentHub 统一托管维护，保存后所有已绑定的 Agent（Antigravity、Gemini CLI 及其他所选 Agent）实时生效。\n\n## 全局规则\n- 修改代码前先阅读相关上下文，保持改动最小且清晰。\n- 使用中文清晰回复，结论先行，关键路径附可点击链接。\n- 所有非平凡变更完成后需运行测试或构建验证。\n`,
+        bindAgentIds: [],
+      });
+      if (!settings.defaultGeminiRuleSeeded) {
+        this.store.writeSettings({ defaultGeminiRuleSeeded: true });
+      }
+    } else if (!settings.defaultGeminiRuleSeeded) {
+      if (!this.db.getAssetBySlug('rule', 'gemini-md')) {
+        this.createRule({
+          slug: 'gemini-md',
+          displayName: 'GEMINI.md（全局）',
+          description: 'Antigravity / Gemini CLI 全局指令配置（~/.gemini/GEMINI.md），也可一键软链共享给其他 Agent',
+          fileName: 'GEMINI.md',
+          content: `# Global GEMINI.md\n\n> 由 AgentHub 统一托管维护，保存后所有已绑定的 Agent（Antigravity、Gemini CLI 及其他所选 Agent）实时生效。\n\n## 全局规则\n- 修改代码前先阅读相关上下文，保持改动最小且清晰。\n- 使用中文清晰回复，结论先行，关键路径附可点击链接。\n- 所有非平凡变更完成后需运行测试或构建验证。\n`,
+          bindAgentIds: [],
+        });
+      }
+      this.store.writeSettings({ defaultGeminiRuleSeeded: true });
     }
     return this.listRules();
   }
@@ -3172,6 +3201,13 @@ export class AgentHubService {
     const targets = [...new Map(request.targets.map((target) => [target.assetId, target])).values()];
     const results: BatchUpgradeItemResult[] = [];
     this.batchUpgrading = true;
+    const batchCacheDir =
+      request.kind === 'skill' && targets.length > 1
+        ? this.store.createStagingDir('batch-repo-cache')
+        : null;
+    const repoCloneCache: BatchRepoCloneCache | undefined = batchCacheDir
+      ? { cacheRoot: batchCacheDir, repos: new Map() }
+      : undefined;
     try {
       for (const target of targets) {
         await yieldTurn();
@@ -3184,7 +3220,7 @@ export class AgentHubService {
         }
 
         try {
-          const result = await this.upgradeAsset(asset.id, 'abort', target.version);
+          const result = await this.upgradeAsset(asset.id, 'abort', target.version, repoCloneCache);
           if (result.alreadyCurrent) {
             results.push({ ...item, status: 'skipped', version: result.newVersion, message: result.message });
           } else if (result.ok) {
@@ -3201,6 +3237,7 @@ export class AgentHubService {
       onProgress?.({ operationId: request.operationId, processed: targets.length, total: targets.length, name: '' });
       return results;
     } finally {
+      if (batchCacheDir) this.store.removeDirSafe(batchCacheDir);
       this.batchUpgrading = false;
     }
   }
@@ -3208,12 +3245,13 @@ export class AgentHubService {
   async upgradeAsset(
     assetId: string,
     dirtyStrategy: 'abort' | 'backup_and_overwrite' = 'abort',
-    checkedVersion?: string
+    checkedVersion?: string,
+    repoCloneCache?: BatchRepoCloneCache
   ): Promise<UpgradeResultDto> {
     if (this.upgradingAssets.has(assetId)) throw new Error('该资产正在更新');
     this.upgradingAssets.add(assetId);
     try {
-      return await this.upgradeAssetOnce(assetId, dirtyStrategy, checkedVersion);
+      return await this.upgradeAssetOnce(assetId, dirtyStrategy, checkedVersion, repoCloneCache);
     } finally {
       this.upgradingAssets.delete(assetId);
     }
@@ -3222,7 +3260,8 @@ export class AgentHubService {
   private async upgradeAssetOnce(
     assetId: string,
     dirtyStrategy: 'abort' | 'backup_and_overwrite',
-    checkedVersion?: string
+    checkedVersion?: string,
+    repoCloneCache?: BatchRepoCloneCache
   ): Promise<UpgradeResultDto> {
     const asset = this.db.getAsset(assetId);
     if (!asset) throw new Error('资产不存在');
@@ -3276,6 +3315,7 @@ export class AgentHubService {
         sourceRef: asset.source_ref ?? undefined,
         sourceSubpath: asset.source_subpath ?? undefined,
         stagingDir,
+        repoCloneCache,
       });
 
       if (!findSkillMd(fetched.fetchedDir)) throw new Error('上游 Skill 缺少 SKILL.md，已保留当前版本');
@@ -3570,7 +3610,7 @@ export class AgentHubService {
   // ==================== 设置、日志、备份与 Profile 导入导出 ====================
 
   getSettings(): AppSettingsDto {
-    const { snapshotHistory: _history, ...base } = this.store.readSettings();
+    const { snapshotHistory: _history, defaultGeminiRuleSeeded: _geminiSeeded, ...base } = this.store.readSettings();
     return {
       ...base,
       githubTokenSet: this.vault.has('system:github_token'),
@@ -3614,8 +3654,34 @@ export class AgentHubService {
     }));
   }
 
+  deleteLogs(ids: string[]): { deleted: number } {
+    return { deleted: this.db.deleteLogs(ids) };
+  }
+
+  clearLogs(): { deleted: number } {
+    return { deleted: this.db.clearLogs() };
+  }
+
   listBackups(): BackupEntryDto[] {
     return this.store.listBackups();
+  }
+
+  deleteBackups(paths: string[]): {
+    deleted: number;
+    freedBytes: number;
+    failed: Array<{ path: string; error: string }>;
+  } {
+    const res = this.store.deleteBackups(paths);
+    if (res.deleted > 0) {
+      const freedMb = (res.freedBytes / 1024 / 1024).toFixed(2);
+      this.db.addLog({
+        action: 'delete_backups',
+        targetSummary: `删除 ${res.deleted} 份备份快照，释放 ${freedMb} MB`,
+        success: res.failed.length === 0,
+        detail: res.failed.length > 0 ? { failed: res.failed } : undefined,
+      });
+    }
+    return res;
   }
 
   /**
@@ -4214,9 +4280,9 @@ export class AgentHubService {
             if (item.kind !== 'mcp' && !fs.lstatSync(directory).isDirectory()) throw new Error('资产版本路径不是目录');
             const existing = this.db.getAssetBySlug(item.kind, item.slug);
             if (existing) {
-              const current = item.kind === 'rule' && (item.slug === 'claude-md' || item.slug === 'agents-md')
+              const current = item.kind === 'rule' && (item.slug === 'claude-md' || item.slug === 'agents-md' || item.slug === 'gemini-md')
                 ? this.getRule(existing.id) : null;
-              const title = item.slug === 'claude-md' ? 'CLAUDE.md' : 'AGENTS.md';
+              const title = item.slug === 'claude-md' ? 'CLAUDE.md' : item.slug === 'gemini-md' ? 'GEMINI.md' : 'AGENTS.md';
               if (current?.versionsCount === 1 && !current.bindings.length
                   && current.content.startsWith(`# Global ${title}\n\n> 由 AgentHub`)) {
                 this.saveRuleContent({ assetId: existing.id, content: fs.readFileSync(path.join(directory, 'RULE.md'), 'utf8'),

@@ -276,6 +276,17 @@ function verifyPayloadLinks(root: string): void {
   visit(root);
 }
 
+export interface BatchRepoCloneEntry {
+  repoDir: string;
+  commitSha: string;
+  resolvedRef: string | null;
+}
+
+export interface BatchRepoCloneCache {
+  cacheRoot: string;
+  repos: Map<string, BatchRepoCloneEntry>;
+}
+
 export async function fetchSourceIntoStaging(params: {
   sourceType: 'github' | 'git' | 'local';
   sourceUrl: string;
@@ -283,6 +294,7 @@ export async function fetchSourceIntoStaging(params: {
   sourceSubpath?: string;
   stagingDir: string;
   skipLinkValidation?: boolean;
+  repoCloneCache?: BatchRepoCloneCache;
 }): Promise<FetchSourceResult> {
   const { sourceType, sourceUrl, stagingDir } = params;
 
@@ -315,29 +327,62 @@ export async function fetchSourceIntoStaging(params: {
     }
   }
 
-  const repoDir = path.join(stagingDir, 'repo');
-  const cloneArgs = ['clone', '--depth', '1'];
-  if (branch) {
-    cloneArgs.push('--branch', branch);
-  }
-  cloneArgs.push('--', cloneUrl, repoDir);
+  const cacheKey =
+    sourceType === 'github'
+      ? `${cloneUrl.trim().toLowerCase()}@@${(branch ?? '').trim()}`
+      : `${cloneUrl.trim()}@@${(branch ?? '').trim()}`;
 
-  await execFileAsync('git', cloneArgs, { timeout: 120_000 });
+  const cached = params.repoCloneCache?.repos.get(cacheKey);
+  let repoDir: string;
+  let commitSha: string;
+  let resolvedRef: string | null;
 
-  // 获取精确 commit SHA 与当前分支名
-  const shaOut = await execFileAsync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { timeout: 10_000 });
-  const commitSha = shaOut.stdout.trim();
-  let resolvedRef = branch ?? null;
-  if (!resolvedRef) {
+  if (cached && fs.existsSync(cached.repoDir)) {
+    repoDir = cached.repoDir;
+    commitSha = cached.commitSha;
+    resolvedRef = cached.resolvedRef;
+  } else {
+    repoDir = params.repoCloneCache
+      ? path.join(
+          params.repoCloneCache.cacheRoot,
+          `repo-${params.repoCloneCache.repos.size + 1}-${Date.now().toString(36)}`
+        )
+      : path.join(stagingDir, 'repo');
+
+    const cloneArgs = ['clone', '--depth', '1'];
+    if (branch) {
+      cloneArgs.push('--branch', branch);
+    }
+    cloneArgs.push('--', cloneUrl, repoDir);
+
     try {
-      const refOut = await execFileAsync(
-        'git',
-        ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD'],
-        { timeout: 10_000 }
-      );
-      resolvedRef = refOut.stdout.trim();
-    } catch {
-      resolvedRef = null;
+      await execFileAsync('git', cloneArgs, { timeout: 120_000 });
+
+      // 获取精确 commit SHA 与当前分支名
+      const shaOut = await execFileAsync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { timeout: 10_000 });
+      commitSha = shaOut.stdout.trim();
+      resolvedRef = branch ?? null;
+      if (!resolvedRef) {
+        try {
+          const refOut = await execFileAsync(
+            'git',
+            ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD'],
+            { timeout: 10_000 }
+          );
+          resolvedRef = refOut.stdout.trim();
+        } catch {
+          resolvedRef = null;
+        }
+      }
+    } catch (error) {
+      if (params.repoCloneCache && fs.existsSync(repoDir)) {
+        fs.rmSync(repoDir, { recursive: true, force: true });
+      }
+      throw error;
+    }
+
+    if (params.repoCloneCache) {
+      params.repoCloneCache.repos.set(cacheKey, { repoDir, commitSha, resolvedRef });
     }
   }
 

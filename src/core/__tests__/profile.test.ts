@@ -84,9 +84,9 @@ it('publishes encrypted Skill files and MCP settings to Git and restores them on
   await expect(dest.service.previewProfile('wrong password', { repo })).rejects.toThrow(/口令不正确/);
   expect(dest.service.listSkills()).toHaveLength(0);
   const firstPreview = await dest.service.previewProfile(password, { repo });
-  expect(firstPreview).toMatchObject({ skills: 1, mcps: 2, rules: 2 });
+  expect(firstPreview).toMatchObject({ skills: 1, mcps: 2, rules: 3 });
   const result = await dest.service.restoreProfile(firstPreview.id, true, false);
-  expect(result).toMatchObject({ restored: 5, bindings: 4, issues: [] });
+  expect(result).toMatchObject({ restored: 6, bindings: 4, issues: [] });
   const destAgent = dest.service.getAgentStatus(agent.id)!;
   const target = path.join(dest.homeDir, 'skills', 'personal-skill');
   expect(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8')).toContain('# Original');

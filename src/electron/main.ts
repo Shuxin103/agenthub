@@ -256,7 +256,10 @@ function registerIpcHandlers(svc: AgentHubService): void {
     return settings;
   });
   handle('logs:list', (limit?: number) => svc.listLogs(limit));
+  handle('logs:delete', (ids: string[]) => svc.deleteLogs(ids));
+  handle('logs:clear', () => svc.clearLogs());
   handle('backups:list', () => svc.listBackups());
+  handle('backups:delete', (paths: string[]) => svc.deleteBackups(paths));
   handle('backups:page', (request?: PageRequest) => svc.store.listBackupPage(request));
   handle('backups:chooseDirectory', async () => {
     const selection = await dialog.showOpenDialog({

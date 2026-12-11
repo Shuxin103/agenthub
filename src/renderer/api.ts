@@ -202,7 +202,14 @@ export interface AgentHubBridge {
     appearance?: Appearance;
   }): Promise<AppSettingsDto>;
   listLogs(limit?: number): Promise<OperationLogDto[]>;
+  deleteLogs(ids: string[]): Promise<{ deleted: number }>;
+  clearLogs(): Promise<{ deleted: number }>;
   listBackups(): Promise<BackupEntryDto[]>;
+  deleteBackups(paths: string[]): Promise<{
+    deleted: number;
+    freedBytes: number;
+    failed: Array<{ path: string; error: string }>;
+  }>;
   listBackupPage(request: PageRequest): Promise<PageResult<BackupEntryDto>>;
   chooseSnapshotDirectory(): Promise<boolean>;
   resetSnapshotDirectory(): Promise<void>;

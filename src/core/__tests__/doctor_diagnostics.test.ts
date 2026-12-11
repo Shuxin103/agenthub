@@ -96,4 +96,46 @@ describe('Directory hash stability & Skill layout inspection', () => {
       svc.close();
     }
   });
+
+  it('4. deleteBackups removes disk files safely and blocks outside paths; deleteLogs/clearLogs remove audit rows', async () => {
+    const root = mkTmp();
+    const svc = await AgentHubService.create({
+      hubRoot: path.join(root, 'hub'),
+      platformEnv: { homeDir: path.join(root, 'home'), platform: 'darwin' },
+    });
+    try {
+      const sampleFile = path.join(root, 'outside-keep.txt');
+      fs.writeFileSync(sampleFile, 'important data');
+      const outsideDir = path.join(root, 'outside-dir');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'keep.txt'), 'keep me');
+
+      const backupPath = svc.store.backupPath(sampleFile, 'test_backup');
+      expect(backupPath).toBeTruthy();
+      expect(fs.existsSync(backupPath!)).toBe(true);
+
+      const res = svc.deleteBackups([backupPath!, outsideDir]);
+      expect(res.deleted).toBe(1);
+      expect(res.freedBytes).toBeGreaterThan(0);
+      expect(res.failed).toHaveLength(1);
+      expect(fs.existsSync(backupPath!)).toBe(false);
+      // Outside directory must remain completely untouched
+      expect(fs.existsSync(path.join(outsideDir, 'keep.txt'))).toBe(true);
+
+      // Audit logs deletion & clear
+      svc.db.addLog({ action: 'test_a', targetSummary: 'row a', success: true });
+      svc.db.addLog({ action: 'test_b', targetSummary: 'row b', success: true });
+      const beforeLogs = svc.listLogs(20);
+      expect(beforeLogs.length).toBeGreaterThanOrEqual(2);
+      const delOne = svc.deleteLogs([beforeLogs[0].id]);
+      expect(delOne.deleted).toBe(1);
+      expect(svc.listLogs(20).some((l) => l.id === beforeLogs[0].id)).toBe(false);
+
+      const cleared = svc.clearLogs();
+      expect(cleared.deleted).toBeGreaterThanOrEqual(1);
+      expect(svc.listLogs(20)).toHaveLength(0);
+    } finally {
+      svc.close();
+    }
+  });
 });

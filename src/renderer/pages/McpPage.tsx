@@ -24,6 +24,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../api';
 import { GitHubMcpSearchModal } from '../components/GitHubMcpSearchModal';
+import { McpDistributionDialog } from '../components/McpDistributionDialog';
 import { Pagination, usePagination } from '../components/Pagination';
 import { BatchUpgradeAction } from '../components/BatchUpgradeAction';
 import { useHubStore } from '../store';
@@ -104,6 +105,11 @@ export const McpPage: React.FC = () => {
     message: string;
   } | null>(null);
   const [uninstallTarget, setUninstallTarget] = useState<McpItemDto | null>(null);
+  const [selectingMcps, setSelectingMcps] = useState(false);
+  const [selectedMcps, setSelectedMcps] = useState<Set<string>>(() => new Set());
+  const [showDistribution, setShowDistribution] = useState(false);
+  const [showBatchUninstallModal, setShowBatchUninstallModal] = useState(false);
+  const [batchDeleting, setBatchDeleting] = useState<{ done: number; total: number } | null>(null);
   const [resolvingConflict, setResolvingConflict] = useState(false);
   const [githubSearch, setGithubSearch] = useState<{ open: boolean; initialQuery?: string }>({
     open: false,
@@ -157,6 +163,60 @@ export const McpPage: React.FC = () => {
       : []
   ))), [mcps]);
   const updateTargets = Array.from(availableUpdates, ([assetId, version]) => ({ assetId, version }));
+
+  function selectMcps(ids: string[], select = true) {
+    setSelectedMcps((previous) => {
+      const next = new Set(previous);
+      for (const id of ids) {
+        if (select) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  const handleBatchDeleteMcps = async (removeFromAgents: boolean) => {
+    const validIds = new Set(mcps.map((m) => m.id));
+    const ids = [...selectedMcps].filter((id) => validIds.has(id));
+    if (!ids.length || batchDeleting) return;
+    setBatchDeleting({ done: 0, total: ids.length });
+    const removedIds: string[] = [];
+    const failed: string[] = [];
+    try {
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        try {
+          await api.uninstallMcp(id, removeFromAgents);
+          removedIds.push(id);
+        } catch (err) {
+          const item = mcps.find((m) => m.id === id);
+          failed.push(`${item?.slug ?? id}: ${(err as Error).message}`);
+        }
+        setBatchDeleting({ done: i + 1, total: ids.length });
+      }
+      if (removedIds.length > 0) {
+        selectMcps(removedIds, false);
+        await Promise.all([refreshMcps(), refreshAgents()]);
+      }
+      setShowBatchUninstallModal(false);
+      if (failed.length === 0) {
+        pushToast(
+          'success',
+          removeFromAgents
+            ? `已批量卸载 ${removedIds.length} 个 MCP 服务并从已绑定 Agent 移除`
+            : `已批量移除 ${removedIds.length} 个 MCP 托管记录（Agent 侧原配置已保留）`
+        );
+        setSelectingMcps(false);
+      } else {
+        pushToast(
+          'error',
+          `成功 ${removedIds.length} 个，失败 ${failed.length} 个：${failed.slice(0, 2).join('；')}`
+        );
+      }
+    } finally {
+      setBatchDeleting(null);
+    }
+  };
 
   const openCreateModal = () => {
     setModalMode('create');
@@ -388,6 +448,16 @@ export const McpPage: React.FC = () => {
           <BatchUpgradeAction kind="mcp" targets={updateTargets} disabled={checkingUpdates || changingVersion}
             onComplete={() => Promise.all([refreshMcps(), refreshAgents()])} />
           <button
+            disabled={mcps.length === 0 || Boolean(batchDeleting)}
+            onClick={() => {
+              if (selectingMcps) setSelectedMcps(new Set());
+              setSelectingMcps(!selectingMcps);
+            }}
+            className="rounded-xl bg-slate-800 px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          >
+            {selectingMcps ? '退出多选' : '批量操作'}
+          </button>
+          <button
             onClick={() => setGithubSearch({ open: true, initialQuery: '' })}
             className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-emerald-500/35 text-xs font-medium text-emerald-200 flex items-center gap-1.5"
           >
@@ -445,6 +515,51 @@ export const McpPage: React.FC = () => {
         />
       </div>
 
+      {selectingMcps && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-xs">
+          <span className="px-1 font-medium text-slate-200">已选 {selectedMcps.size} 项</span>
+          <button
+            disabled={!items.some((item) => !selectedMcps.has(item.id)) || Boolean(batchDeleting)}
+            onClick={() => selectMcps(items.map((item) => item.id))}
+            className="rounded-lg bg-slate-800 px-2.5 py-1.5 disabled:opacity-40"
+          >
+            全选本页
+          </button>
+          <button
+            disabled={!filtered.some((item) => !selectedMcps.has(item.id)) || Boolean(batchDeleting)}
+            onClick={() => selectMcps(filtered.map((item) => item.id))}
+            className="rounded-lg bg-slate-800 px-2.5 py-1.5 disabled:opacity-40"
+          >
+            {search.trim() ? '全选筛选结果' : '全选已托管 MCP'} ({filtered.length})
+          </button>
+          <button
+            disabled={!selectedMcps.size || Boolean(batchDeleting)}
+            onClick={() => setSelectedMcps(new Set())}
+            className="rounded-lg bg-slate-800 px-2.5 py-1.5 disabled:opacity-40"
+          >
+            清空选择
+          </button>
+          <button
+            disabled={!selectedMcps.size || !managedMcpAgents.length || Boolean(batchDeleting)}
+            onClick={() => setShowDistribution(true)}
+            className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-white flex items-center gap-1 disabled:opacity-40"
+          >
+            <Link2 className="w-3.5 h-3.5" />
+            分发到 Agent
+          </button>
+          <button
+            disabled={!selectedMcps.size || Boolean(batchDeleting)}
+            onClick={() => setShowBatchUninstallModal(true)}
+            className="rounded-lg bg-rose-600 hover:bg-rose-500 px-3 py-1.5 text-white flex items-center gap-1 disabled:opacity-40"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            {batchDeleting
+              ? `正在删除 ${batchDeleting.done} / ${batchDeleting.total}...`
+              : `批量删除 (${selectedMcps.size})`}
+          </button>
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <div className="p-12 rounded-2xl bg-slate-900/50 border border-slate-800/80 text-center space-y-3">
           <Cpu className="w-8 h-8 text-emerald-400/60 mx-auto" />
@@ -467,6 +582,15 @@ export const McpPage: React.FC = () => {
                 <div className="flex items-start justify-between gap-4">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
+                      {selectingMcps && (
+                        <input
+                          type="checkbox"
+                          aria-label={`选择 MCP ${mcp.displayName}`}
+                          checked={selectedMcps.has(mcp.id)}
+                          className="size-4 shrink-0 accent-emerald-500"
+                          onChange={(event) => selectMcps([mcp.id], event.target.checked)}
+                        />
+                      )}
                       <span className="text-sm font-semibold text-slate-100">{mcp.displayName}</span>
                       <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
                         {mcp.slug}
@@ -1199,6 +1323,68 @@ export const McpPage: React.FC = () => {
                 className="px-3.5 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300"
               >
                 取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showDistribution && (
+        <McpDistributionDialog
+          agents={managedMcpAgents}
+          mcps={mcps.filter((m) => selectedMcps.has(m.id))}
+          onClose={() => setShowDistribution(false)}
+          onComplete={() => Promise.all([refreshMcps(), refreshAgents()])}
+        />
+      )}
+
+      {showBatchUninstallModal && selectedMcps.size > 0 && (
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-100">
+                批量卸载 {selectedMcps.size} 个 MCP 服务
+              </h2>
+              <button
+                disabled={Boolean(batchDeleting)}
+                onClick={() => setShowBatchUninstallModal(false)}
+                className="text-slate-400 hover:text-slate-200 disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              请选择批量卸载方式。如果部分 MCP 在 Agent 侧被手动修改过，可选择仅移除托管记录并保留原配置。
+            </p>
+            {batchDeleting && (
+              <div className="text-xs text-indigo-300 font-medium">
+                正在处理 {batchDeleting.done} / {batchDeleting.total}...
+              </div>
+            )}
+            <div className="space-y-2">
+              <button
+                disabled={Boolean(batchDeleting)}
+                onClick={() => handleBatchDeleteMcps(false)}
+                className="w-full text-left p-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50"
+              >
+                <div className="text-xs font-semibold text-slate-100">
+                  仅从 AgentHub 移除记录（保留 Agent 原配置）
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  不修改 Claude Code / Codex 等配置文件中的已有条目
+                </div>
+              </button>
+              <button
+                disabled={Boolean(batchDeleting)}
+                onClick={() => handleBatchDeleteMcps(true)}
+                className="w-full text-left p-3 rounded-xl bg-rose-950/40 hover:bg-rose-950/70 border border-rose-500/35 disabled:opacity-50"
+              >
+                <div className="text-xs font-semibold text-rose-300">
+                  彻底卸载并从已绑定 Agent 移除配置
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  自动备份各 Agent 配置文件后移除这 {selectedMcps.size} 个 MCP 条目及托管运行目录
+                </div>
               </button>
             </div>
           </div>

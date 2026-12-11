@@ -44,6 +44,7 @@ export const SkillsPage: React.FC = () => {
   const [selectingSkills, setSelectingSkills] = useState(false);
   const [selectedSkills, setSelectedSkills] = useState<Set<string>>(() => new Set());
   const [showDistribution, setShowDistribution] = useState(false);
+  const [batchDeleting, setBatchDeleting] = useState<{ done: number; total: number } | null>(null);
   const [githubSearchModal, setGithubSearchModal] = useState<{
     open: boolean;
     bindToSkill?: SkillItemDto | null;
@@ -65,6 +66,50 @@ export const SkillsPage: React.FC = () => {
       return next;
     });
   }
+
+  const handleBatchDeleteSkills = async () => {
+    const validIds = new Set(skills.map((s) => s.id));
+    const ids = [...selectedSkills].filter((id) => validIds.has(id));
+    if (!ids.length || batchDeleting) return;
+    if (
+      !window.confirm(
+        `确定批量卸载选中的 ${ids.length} 个 Skills 并移除它们在所有受控 Agent 下的软链接？`
+      )
+    ) {
+      return;
+    }
+    setBatchDeleting({ done: 0, total: ids.length });
+    const removedIds: string[] = [];
+    const failed: string[] = [];
+    try {
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        try {
+          await api.uninstallSkill(id, true);
+          removedIds.push(id);
+        } catch (err) {
+          const item = skills.find((s) => s.id === id);
+          failed.push(`${item?.slug ?? id}: ${(err as Error).message}`);
+        }
+        setBatchDeleting({ done: i + 1, total: ids.length });
+      }
+      if (removedIds.length > 0) {
+        selectSkills(removedIds, false);
+        await Promise.all([refreshSkills(), refreshAgents()]);
+      }
+      if (failed.length === 0) {
+        pushToast('success', `已批量卸载 ${removedIds.length} 个 Skills`);
+        setSelectingSkills(false);
+      } else {
+        pushToast(
+          'error',
+          `已卸载 ${removedIds.length} 个，失败 ${failed.length} 个：${failed.slice(0, 2).join('；')}`
+        );
+      }
+    } finally {
+      setBatchDeleting(null);
+    }
+  };
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [sourceType, setSourceType] = useState<'github' | 'git' | 'local'>('github');
   const [sourceUrl, setSourceUrl] = useState('');
@@ -272,14 +317,14 @@ export const SkillsPage: React.FC = () => {
             onComplete={() => Promise.all([refreshSkills(), refreshAgents()])} />
 
           <button
-            disabled={skills.length === 0}
+            disabled={skills.length === 0 || Boolean(batchDeleting)}
             onClick={() => {
               if (selectingSkills) setSelectedSkills(new Set());
               setSelectingSkills(!selectingSkills);
             }}
             className="rounded-xl bg-slate-800 px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
-            {selectingSkills ? '退出多选' : '批量分发'}
+            {selectingSkills ? '退出多选' : '批量操作'}
           </button>
 
           <button
@@ -354,10 +399,20 @@ export const SkillsPage: React.FC = () => {
             className="rounded-lg bg-slate-800 px-2.5 py-1.5 disabled:opacity-40">
             {search.trim() ? '全选筛选结果' : '全选已托管 Skills'} ({filteredSkills.length})
           </button>
-          <button disabled={!selectedSkills.size} onClick={() => setSelectedSkills(new Set())}
+          <button disabled={!selectedSkills.size || Boolean(batchDeleting)} onClick={() => setSelectedSkills(new Set())}
             className="rounded-lg bg-slate-800 px-2.5 py-1.5 disabled:opacity-40">清空选择</button>
-          <button disabled={!selectedSkills.size || !managedSkillAgents.length} onClick={() => setShowDistribution(true)}
-            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-white disabled:opacity-40">分发到 Agent</button>
+          <button disabled={!selectedSkills.size || !managedSkillAgents.length || Boolean(batchDeleting)} onClick={() => setShowDistribution(true)}
+            className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-white disabled:opacity-40">分发到 Agent</button>
+          <button
+            disabled={!selectedSkills.size || Boolean(batchDeleting)}
+            onClick={handleBatchDeleteSkills}
+            className="rounded-lg bg-rose-600 hover:bg-rose-500 px-3 py-1.5 text-white flex items-center gap-1 disabled:opacity-40"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            {batchDeleting
+              ? `正在删除 ${batchDeleting.done} / ${batchDeleting.total}...`
+              : `批量删除 (${selectedSkills.size})`}
+          </button>
         </div>
       )}
 

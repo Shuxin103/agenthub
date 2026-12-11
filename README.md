@@ -31,7 +31,7 @@ A full-stack TypeScript desktop application (**Electron + React 19 + Tailwind CS
    - Sensitive environment variables are encrypted via Electron `safeStorage` (macOS Keychain / Windows DPAPI / Linux Secret Service).
    - `npm` / `PyPI` local MCP servers can run in isolated versioned runtimes with update checks and rollback; remote HTTP/SSE servers and custom commands are managed as external configs.
 6. **Global Rules Center (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`)**:
-   - Edit and share global instruction files across multiple agents via `~/.agenthub/active/rules/*.md` two-level file symlinks, import existing files from disk, and automatically create immutable version snapshots on save with one-click rollback.
+   - Built-in global `CLAUDE.md`, `AGENTS.md`, and `GEMINI.md` templates with shared symlink distribution across multiple agents (`~/.agenthub/active/rules/*.md`), one-click import from disk, and automatic versioned snapshots with rollback.
 7. **GitHub Discovery, Batch Source Alignment & Flexible Install (Skills & MCP)**:
    - **GitHub Skills Search**: Search by Skill keyword (GitHub Code Search), repository keyword, or direct `owner/repo` URL, preview `SKILL.md` inline, and install/distribute to selected agents in one click.
    - **Batch Local Skills ↔ GitHub Source Alignment**: Automatically matches local skills missing an upstream URL (via directory name, `.git`, metadata, and known repo indexes), previews confidence scores, and batch-links update sources so future upgrades are one click away.
@@ -39,8 +39,9 @@ A full-stack TypeScript desktop application (**Electron + React 19 + Tailwind CS
 8. **Local Skills Deduplication & Source-Level Sharing**:
    - **One-Click Deduplication**: Scans all managed Skills for 100% identical content, same GitHub/Git upstream with version diffs, or same base name with different content. Merges identical copies into a single shared store directory, atomically repoints all agent symlinks (keeping each agent's original folder name), and automatically inherits GitHub upstream links.
    - **Deduplicated Takeover at Source**: When adopting unmanaged assets across agents, separate physical copies with identical content are automatically merged into one shared Skill instead of creating duplicated `codex-*` / `opencode-*` entries.
-9. **Doctor Health Check, Monthly Auto-Backup & Lockfile Export**:
-   - Detects broken symlinks (Skills / Global Rules), empty directories, unexpanded source packs (nested `SKILL.md`), locale-stable dirty edits, missing secrets, and local runtimes—with one-click repair and `agenthub.lock.json` export (redacting MCP launch args, env values, URLs, and headers).
+9. **On-Demand Doctor Health Check, Batch Management & Monthly Auto-Backup**:
+   - Run health checks on demand (broken symlinks, empty directories, nested `SKILL.md` packs, locale-stable dirty edits, missing secrets, and local runtimes) with one-click repair, batch deletion of backup snapshots (cleaning disk folders safely) and audit logs, plus `agenthub.lock.json` export.
+   - Multi-select batch operations across **Skills** (batch distribute / delete / same-repo cached batch upgrade) and **MCP** (batch distribute to multiple agents / batch delete).
    - Supports **Monthly Automatic Full Backups** (archives `db.sqlite`, `settings.json`, and `store/` into a compressed `.tar.gz` every 30 days, keeping the latest 3 monthly archives) and configurable version retention (setting `keepVersionHistory = 1` automatically deletes old Skill & managed MCP versions once an upgrade succeeds).
 
 ---

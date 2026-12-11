@@ -636,4 +636,28 @@ export class HubDatabase {
       [limit]
     );
   }
+
+  deleteLogs(ids: string[]): number {
+    const unique = [...new Set(ids.filter((id) => typeof id === 'string' && id.trim().length > 0))];
+    if (unique.length === 0) return 0;
+    let deleted = 0;
+    this.batchWrites(() => {
+      for (const id of unique) {
+        const exists = this.queryOne<{ id: string }>('SELECT id FROM operation_logs WHERE id = ?', [id]);
+        if (!exists) continue;
+        this.exec('DELETE FROM operation_logs WHERE id = ?', [id]);
+        deleted++;
+      }
+    });
+    return deleted;
+  }
+
+  clearLogs(): number {
+    const row = this.queryOne<{ c: number }>('SELECT COUNT(*) AS c FROM operation_logs');
+    const count = row?.c ?? 0;
+    if (count > 0) {
+      this.exec('DELETE FROM operation_logs');
+    }
+    return count;
+  }
 }
