@@ -111,6 +111,40 @@ export function sanitizeSlug(raw: string): string {
 }
 
 /**
+ * 批量更新预检：一次获取 GitHub 仓库分支最新 HEAD Commit SHA，用于跳过未变动的同仓多个子 Skill
+ */
+export async function fetchGitHubRepoHeadSha(params: {
+  owner: string;
+  repo: string;
+  branch?: string;
+  githubToken?: string | null;
+}): Promise<{ commitSha: string; message: string | null } | null> {
+  const qs = new URLSearchParams({ per_page: '1' });
+  if (params.branch) qs.set('sha', params.branch);
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'AgentHub/1.0',
+  };
+  if (params.githubToken) headers.Authorization = `Bearer ${params.githubToken}`;
+  try {
+    const res = await fetch(
+      `https://api.github.com/repos/${params.owner}/${params.repo}/commits?${qs.toString()}`,
+      { headers }
+    );
+    if (!res.ok) return null;
+    const commits = (await res.json()) as Array<{ sha?: string; commit?: { message?: string } }>;
+    const top = Array.isArray(commits) ? commits[0] : null;
+    if (!top?.sha) return null;
+    return {
+      commitSha: top.sha,
+      message: top.commit?.message?.split('\n')[0] ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 检查远端最新版本（轻量无 clone）
  */
 export async function checkRemoteLatestVersion(params: {

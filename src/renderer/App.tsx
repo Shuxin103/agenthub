@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 import appIcon from './assets/app-icon.png';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { AgentsPage } from './pages/AgentsPage';
 import { DoctorPage } from './pages/DoctorPage';
 import { McpPage } from './pages/McpPage';
@@ -213,6 +214,7 @@ export default function App() {
       </div>
 
       <ToastOverlay toasts={toasts} onClose={removeToast} />
+      <ConfirmDialog />
     </div>
   );
 }

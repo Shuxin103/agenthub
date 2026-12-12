@@ -18,7 +18,7 @@ type SourceFields = { type: ProjectSource['type']; url: string; ref: string; sub
 const emptySource: SourceFields = { type: 'git', url: '', ref: '', subpath: '' };
 
 export function ProjectsPage() {
-  const { pushToast } = useHubStore();
+  const { pushToast, askConfirm } = useHubStore();
   const [projects, setProjects] = useState<ProjectWorkspaceDto[]>([]);
   const [workspace, setWorkspace] = useState<ProjectWorkspaceDto | null>(null);
   const [files, setFiles] = useState<ProjectFileDto[]>([]);
@@ -83,12 +83,18 @@ export function ProjectsPage() {
     });
   }, []);
 
-  function leaveEditor() {
-    return !editor || editor.draft === editor.content || window.confirm('放弃尚未保存的编辑？');
+  async function leaveEditor() {
+    if (!editor || editor.draft === editor.content) return true;
+    return askConfirm({
+      title: '放弃未保存的编辑',
+      message: '当前文件有尚未保存的修改，继续将丢失这些修改，确定放弃？',
+      confirmLabel: '放弃修改',
+      tone: 'danger',
+    });
   }
 
-  function openEntry(id: string, entry: ProjectFileDto) {
-    if (!leaveEditor()) return;
+  async function openEntry(id: string, entry: ProjectFileDto) {
+    if (!(await leaveEditor())) return;
     if (entry.kind === 'directory') {
       void run('正在读取目录…', () => browse(id, entry.path));
       return;
@@ -103,9 +109,15 @@ export function ProjectsPage() {
     });
   }
 
-  function deleteSelected() {
-    if (!workspace || !selection || !leaveEditor()) return;
-    if (!window.confirm(`删除「${selection.path}」？AgentHub 会先保存可恢复的快照。`)) return;
+  async function deleteSelected() {
+    if (!workspace || !selection || !(await leaveEditor())) return;
+    const confirmed = await askConfirm({
+      title: '删除项目文件',
+      message: `删除「${selection.path}」？AgentHub 会先保存可恢复的快照。`,
+      confirmLabel: '确认删除',
+      tone: 'danger',
+    });
+    if (!confirmed) return;
     void run('正在备份并删除…', async () => {
       await api.projectsRemove(workspace.id, selection.path);
       const parent = directory === selection.path ? directory.split('/').slice(0, -1).join('/') : directory;
@@ -128,8 +140,8 @@ export function ProjectsPage() {
     <div className="space-y-5">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-semibold">项目工作区</h1>
-        <button className={primary} disabled={!!busy} onClick={() => {
-          if (leaveEditor()) void run('正在导入项目…', async () => {
+        <button className={primary} disabled={!!busy} onClick={async () => {
+          if (await leaveEditor()) void run('正在导入项目…', async () => {
             const selected = await api.projectsAdd();
             if (!selected) return;
             setProjects(await api.projectsList());
@@ -145,9 +157,9 @@ export function ProjectsPage() {
       ) : (
         <fieldset disabled={!!busy} className="space-y-4">
           <div className="flex flex-wrap gap-3">
-            <select aria-label="项目" className={input + ' max-w-sm'} value={workspace.id} onChange={(event) => {
+            <select aria-label="项目" className={input + ' max-w-sm'} value={workspace.id} onChange={async (event) => {
               const selected = projects.find((project) => project.id === event.target.value);
-              if (selected && leaveEditor()) void run('正在切换项目…', () => openWorkspace(selected));
+              if (selected && (await leaveEditor())) void run('正在切换项目…', () => openWorkspace(selected));
             }}>
               {projects.map((project) => <option key={project.id} value={project.id}>{project.name} · {project.root}</option>)}
             </select>
@@ -204,15 +216,15 @@ export function ProjectsPage() {
           <div className="grid gap-4 lg:grid-cols-[minmax(240px,1fr)_minmax(380px,2fr)]">
             <section className="space-y-2 rounded-xl border border-slate-800 p-3">
               <div className="flex flex-wrap gap-2">
-                <button className={button} onClick={() => {
-                  if (leaveEditor()) void run('正在读取项目…', () => browse(workspace.id, null));
+                <button className={button} onClick={async () => {
+                  if (await leaveEditor()) void run('正在读取项目…', () => browse(workspace.id, null));
                 }}>托管文件</button>
-                <button className={button} onClick={() => {
-                  if (leaveEditor()) void run('正在读取目录…', () => browse(workspace.id, ''));
+                <button className={button} onClick={async () => {
+                  if (await leaveEditor()) void run('正在读取目录…', () => browse(workspace.id, ''));
                 }}>浏览项目目录</button>
                 {!!directory && (
-                  <button className={button} onClick={() => {
-                    if (leaveEditor()) void run('正在读取目录…', () => browse(workspace.id, directory.split('/').slice(0, -1).join('/')));
+                  <button className={button} onClick={async () => {
+                    if (await leaveEditor()) void run('正在读取目录…', () => browse(workspace.id, directory.split('/').slice(0, -1).join('/')));
                   }}>上一级</button>
                 )}
               </div>
@@ -223,7 +235,7 @@ export function ProjectsPage() {
                 {(directory === null ? files : contents).filter((file) => file.path.toLowerCase().includes(filter.trim().toLowerCase())).map((file) => (
                   <button key={file.path} className={`flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs
                     ${selection?.path === file.path ? 'bg-indigo-500/20 text-indigo-300' : 'text-slate-300 hover:bg-slate-800'}`}
-                    title={file.path} onClick={() => openEntry(workspace.id, file)}>
+                    title={file.path} onClick={() => void openEntry(workspace.id, file)}>
                     {file.kind === 'directory' ? <Folder size={13} /> : <FileText size={13} />}
                     <span className="min-w-0 truncate">{directory === null ? file.path : file.path.split('/').at(-1)}</span>
                     {file.kind === 'symlink' && <span className="shrink-0 text-slate-400">软链接</span>}
@@ -247,7 +259,7 @@ export function ProjectsPage() {
                       })}>移动到其他项目</button>
                     )}
                     {selection.kind !== 'symlink' && (
-                      <button className={button + ' text-rose-400'} onClick={deleteSelected}>删除</button>
+                      <button className={button + ' text-rose-400'} onClick={() => void deleteSelected()}>删除</button>
                     )}
                   </div>
                   {moveTarget && (
@@ -409,8 +421,8 @@ export function ProjectsPage() {
                 <div className="flex justify-end gap-2">
                   <button className={button} onClick={() => setPreview(null)}>关闭</button>
                   <button className={primary} disabled={!Object.keys(choices).length}
-                    onClick={() => {
-                      if (!leaveEditor()) return;
+                    onClick={async () => {
+                      if (!(await leaveEditor())) return;
                       void run('正在应用选中的文件…', async () => {
                         const result = await api.projectsApply(workspace.id, preview.id, Object.values(choices));
                         setIssues(result.issues);

@@ -27,6 +27,7 @@ const IGNORED_NAMES = new Set(['.git', '.DS_Store', 'node_modules', '.venv', '__
 
 export class HubStore {
   readonly paths: HubPaths;
+  private dirHashCache = new Map<string, { sig: string; hash: string }>();
 
   constructor(rootDir: string) {
     this.paths = {
@@ -289,11 +290,11 @@ export class HubStore {
 
   /**
    * 递归计算目录内容 SHA-256（忽略 .git / node_modules / .venv / .DS_Store）
-   * 固定按 en-US 排序，避免不同终端/系统 locale 下中文文件名排序差异导致误判脏改
+   * 固定按 en-US 排序，并基于纳秒级文件元数据签名做内存缓存，避免千级 Skills 列表刷新反复全盘读文件
    */
   computeDirectoryHash(dirPath: string, locale: string | undefined = 'en-US'): string {
     if (!fs.existsSync(dirPath)) return '';
-    const files: string[] = [];
+    const items: Array<{ rel: string; isLink: boolean; linkTarget?: string; meta: string }> = [];
     const walk = (cur: string, relBase: string) => {
       const entries = fs
         .readdirSync(cur, { withFileTypes: true })
@@ -305,24 +306,58 @@ export class HubStore {
         if (entry.isDirectory()) {
           walk(full, rel);
         } else if (entry.isFile()) {
-          files.push(rel);
+          const st = fs.lstatSync(full, { bigint: true });
+          items.push({
+            rel,
+            isLink: false,
+            meta: `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`,
+          });
         } else if (entry.isSymbolicLink()) {
-          files.push(`symlink:${rel}:${fs.readlinkSync(full)}`);
+          const linkTarget = fs.readlinkSync(full);
+          items.push({
+            rel,
+            isLink: true,
+            linkTarget,
+            meta: `L:${linkTarget}`,
+          });
         }
       }
     };
     walk(dirPath, '');
+
+    const sigHash = crypto.createHash('sha1');
+    for (const item of items) {
+      sigHash.update(item.rel);
+      sigHash.update('\0');
+      sigHash.update(item.meta);
+      sigHash.update('\0');
+    }
+    const sig = sigHash.digest('hex');
+    const cacheKey = `${path.resolve(dirPath)}::${locale ?? 'default'}`;
+    const cached = this.dirHashCache.get(cacheKey);
+    if (cached && cached.sig === sig) {
+      return cached.hash;
+    }
+
     const hash = crypto.createHash('sha256');
-    for (const item of files) {
-      hash.update(item);
-      hash.update('\0');
-      if (!item.startsWith('symlink:')) {
-        const content = fs.readFileSync(path.join(dirPath, item));
+    for (const item of items) {
+      if (item.isLink) {
+        hash.update(`symlink:${item.rel}:${item.linkTarget}`);
+        hash.update('\0');
+      } else {
+        hash.update(item.rel);
+        hash.update('\0');
+        const content = fs.readFileSync(path.join(dirPath, item.rel));
         hash.update(content);
       }
       hash.update('\0');
     }
-    return hash.digest('hex');
+    const digest = hash.digest('hex');
+    if (this.dirHashCache.size > 5000) {
+      this.dirHashCache.clear();
+    }
+    this.dirHashCache.set(cacheKey, { sig, hash: digest });
+    return digest;
   }
 
   /**

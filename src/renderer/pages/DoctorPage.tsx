@@ -25,7 +25,7 @@ function formatBytes(bytes: number): string {
 }
 
 export const DoctorPage: React.FC = () => {
-  const { doctor, runDoctor, refreshSkills, refreshMcps, refreshRules, pushToast } = useHubStore();
+  const { doctor, runDoctor, refreshSkills, refreshMcps, refreshRules, pushToast, askConfirm } = useHubStore();
   const [running, setRunning] = useState(false);
   const [snapshots, setSnapshots] = useState<PageResult<BackupEntryDto>>({ ...FIRST_PAGE, total: 0, entries: [] });
   const { items: issues, resetPage: resetIssuesPage, ...issuesPagination } = usePagination(doctor?.issues ?? []);
@@ -129,13 +129,13 @@ export const DoctorPage: React.FC = () => {
 
   const handleDeleteBackups = async (paths: string[]) => {
     if (!paths.length || deletingBackups) return;
-    if (
-      !window.confirm(
-        `确定永久删除选中的 ${paths.length} 份备份快照？对应的磁盘目录及文件将一并删除且不可恢复。`
-      )
-    ) {
-      return;
-    }
+    const confirmed = await askConfirm({
+      title: '永久删除备份快照',
+      message: `确定永久删除选中的 ${paths.length} 份备份快照？对应的磁盘目录及文件将一并删除且不可恢复。`,
+      confirmLabel: '确认永久删除',
+      tone: 'danger',
+    });
+    if (!confirmed) return;
     setDeletingBackups(true);
     try {
       const res = await api.deleteBackups(paths);
@@ -174,7 +174,13 @@ export const DoctorPage: React.FC = () => {
 
   const handleDeleteLogs = async (ids: string[]) => {
     if (!ids.length || deletingLogs) return;
-    if (!window.confirm(`确定删除选中的 ${ids.length} 条操作审计日志？`)) return;
+    const confirmed = await askConfirm({
+      title: '删除操作审计日志',
+      message: `确定删除选中的 ${ids.length} 条操作审计日志？`,
+      confirmLabel: '确认删除',
+      tone: 'danger',
+    });
+    if (!confirmed) return;
     setDeletingLogs(true);
     try {
       const res = await api.deleteLogs(ids);
@@ -191,7 +197,13 @@ export const DoctorPage: React.FC = () => {
 
   const handleClearAllLogs = async () => {
     if (deletingLogs) return;
-    if (!window.confirm('确定清空全部历史操作审计日志？此操作不可恢复。')) return;
+    const confirmed = await askConfirm({
+      title: '清空操作审计日志',
+      message: '确定清空全部历史操作审计日志？此操作不可恢复。',
+      confirmLabel: '确认清空',
+      tone: 'danger',
+    });
+    if (!confirmed) return;
     setDeletingLogs(true);
     try {
       const res = await api.clearLogs();

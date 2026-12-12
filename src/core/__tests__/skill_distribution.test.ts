@@ -122,3 +122,48 @@ it('stops before the next chunk if the approved Agent directory is redirected', 
   expect(fs.readdirSync(after)).toEqual([]);
   expect(fs.readdirSync(before)).toHaveLength(completed);
 });
+
+it('supports batch unbinding for a single Agent or all managed Agents without deleting store files', async () => {
+  const first = makeSkill('unbind-one');
+  const second = makeSkill('unbind-two');
+  const a1 = service.updateAgentControl({ agentId: 'claude-code', manageSkills: true, manageMcp: false });
+  const a2 = service.updateAgentControl({ agentId: 'codex', manageSkills: true, manageMcp: false });
+
+  await service.distributeSkills({ operationId: 'bind-1', agentId: 'claude-code', skillIds: [first, second] });
+  await service.distributeSkills({ operationId: 'bind-2', agentId: 'codex', skillIds: [first, second] });
+
+  // Unbind only claude-code for `first`
+  const singleRes = await service.distributeSkills({
+    operationId: 'unbind-single',
+    agentId: 'claude-code',
+    skillIds: [first],
+    mode: 'unbind',
+  });
+  expect(singleRes).toEqual({ total: 1, linked: 1, alreadyLinked: 0, issues: [] });
+  expect(fs.existsSync(path.join(a1.effectiveSkillsPath!, first))).toBe(false);
+  expect(fs.existsSync(path.join(a2.effectiveSkillsPath!, first))).toBe(true);
+  // Store files remain intact
+  expect(service.getSkill(first)).not.toBeNull();
+  expect(fs.existsSync(service.getSkill(first)!.activePath)).toBe(true);
+
+  // Unbind `__all__` for both skills
+  const allRes = await service.distributeSkills({
+    operationId: 'unbind-all',
+    agentId: '__all__',
+    skillIds: [first, second],
+    mode: 'unbind',
+  });
+  expect(allRes).toEqual({ total: 2, linked: 2, alreadyLinked: 0, issues: [] });
+  expect(service.getSkill(first)!.bindings).toHaveLength(0);
+  expect(service.getSkill(second)!.bindings).toHaveLength(0);
+  expect(fs.existsSync(path.join(a1.effectiveSkillsPath!, second))).toBe(false);
+  expect(fs.existsSync(path.join(a2.effectiveSkillsPath!, second))).toBe(false);
+  // Re-running unbind reports alreadyLinked (no-op)
+  const noopRes = await service.distributeSkills({
+    operationId: 'unbind-noop',
+    agentId: '__all__',
+    skillIds: [first],
+    mode: 'unbind',
+  });
+  expect(noopRes).toEqual({ total: 1, linked: 0, alreadyLinked: 1, issues: [] });
+});

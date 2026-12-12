@@ -38,12 +38,14 @@ export const SkillsPage: React.FC = () => {
     refreshAgents,
     pushToast,
     setActiveTab,
+    askConfirm,
   } = useHubStore();
 
   const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'updatable' | 'remote' | 'unaligned' | 'stub'>('all');
   const [selectingSkills, setSelectingSkills] = useState(false);
   const [selectedSkills, setSelectedSkills] = useState<Set<string>>(() => new Set());
-  const [showDistribution, setShowDistribution] = useState(false);
+  const [distributionMode, setDistributionMode] = useState<'bind' | 'unbind' | null>(null);
   const [batchDeleting, setBatchDeleting] = useState<{ done: number; total: number } | null>(null);
   const [githubSearchModal, setGithubSearchModal] = useState<{
     open: boolean;
@@ -71,13 +73,13 @@ export const SkillsPage: React.FC = () => {
     const validIds = new Set(skills.map((s) => s.id));
     const ids = [...selectedSkills].filter((id) => validIds.has(id));
     if (!ids.length || batchDeleting) return;
-    if (
-      !window.confirm(
-        `确定批量卸载选中的 ${ids.length} 个 Skills 并移除它们在所有受控 Agent 下的软链接？`
-      )
-    ) {
-      return;
-    }
+    const confirmed = await askConfirm({
+      title: '批量卸载 Skills',
+      message: `确定批量卸载选中的 ${ids.length} 个 Skills 并移除它们在所有受控 Agent 下的软链接？`,
+      confirmLabel: `确认卸载 (${ids.length})`,
+      tone: 'danger',
+    });
+    if (!confirmed) return;
     setBatchDeleting({ done: 0, total: ids.length });
     const removedIds: string[] = [];
     const failed: string[] = [];
@@ -149,16 +151,35 @@ export const SkillsPage: React.FC = () => {
     [agents]
   );
 
+  const statusCounts = useMemo(() => {
+    let updatable = 0;
+    let remote = 0;
+    let unaligned = 0;
+    let stub = 0;
+    for (const s of skills) {
+      if (s.updateAvailable) updatable++;
+      if (s.sourceType === 'github' || s.sourceType === 'git') remote++;
+      else unaligned++;
+      if (s.stubReason) stub++;
+    }
+    return { all: skills.length, updatable, remote, unaligned, stub };
+  }, [skills]);
+
   const filteredSkills = useMemo(() => {
-    if (!search.trim()) return skills;
-    const q = search.toLowerCase();
-    return skills.filter(
-      (s) =>
+    const q = search.trim().toLowerCase();
+    return skills.filter((s) => {
+      if (statusFilter === 'updatable' && !s.updateAvailable) return false;
+      if (statusFilter === 'remote' && s.sourceType !== 'github' && s.sourceType !== 'git') return false;
+      if (statusFilter === 'unaligned' && (s.sourceType === 'github' || s.sourceType === 'git')) return false;
+      if (statusFilter === 'stub' && !s.stubReason) return false;
+      if (!q) return true;
+      return (
         s.slug.toLowerCase().includes(q) ||
         s.displayName.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q)
-    );
-  }, [skills, search]);
+      );
+    });
+  }, [skills, search, statusFilter]);
 
   const { items, resetPage, ...pagination } = usePagination(filteredSkills);
 
@@ -377,15 +398,51 @@ export const SkillsPage: React.FC = () => {
         </div>
       )}
 
-      {/* 搜索 */}
-      <div className="relative max-w-sm">
-        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-        <input
-          value={search}
-          onChange={(e) => { setSearch(e.target.value); resetPage(); }}
-          placeholder="搜索已安装 Skills..."
-          className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-        />
+      {/* 搜索与状态快捷筛选 */}
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[220px] max-w-sm">
+          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            value={search}
+            onChange={(e) => { setSearch(e.target.value); resetPage(); }}
+            placeholder="搜索已安装 Skills..."
+            className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'all', label: '全部', count: statusCounts.all },
+              { id: 'updatable', label: '可更新', count: statusCounts.updatable },
+              { id: 'remote', label: '已对齐上游', count: statusCounts.remote },
+              { id: 'unaligned', label: '未对齐', count: statusCounts.unaligned },
+              { id: 'stub', label: '空壳占位', count: statusCounts.stub },
+            ] as const
+          ).map((pill) => {
+            const active = statusFilter === pill.id;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => { setStatusFilter(pill.id); resetPage(); }}
+                className={`px-2.5 py-1.5 rounded-lg text-xs border transition flex items-center gap-1.5 ${
+                  active
+                    ? pill.id === 'updatable'
+                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-200 font-medium'
+                      : pill.id === 'stub'
+                        ? 'bg-rose-500/20 border-rose-500/50 text-rose-200 font-medium'
+                        : 'bg-indigo-500/20 border-indigo-500/50 text-indigo-200 font-medium'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <span>{pill.label}</span>
+                <span className={`text-[10px] px-1.5 py-0.5 rounded-md ${active ? 'bg-black/25' : 'bg-slate-800 text-slate-500'}`}>
+                  {pill.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {selectingSkills && (
@@ -397,12 +454,14 @@ export const SkillsPage: React.FC = () => {
           <button disabled={!filteredSkills.some((item) => !selectedSkills.has(item.id))}
             onClick={() => selectSkills(filteredSkills.map((item) => item.id))}
             className="rounded-lg bg-slate-800 px-2.5 py-1.5 disabled:opacity-40">
-            {search.trim() ? '全选筛选结果' : '全选已托管 Skills'} ({filteredSkills.length})
+            {search.trim() || statusFilter !== 'all' ? '全选筛选结果' : '全选已托管 Skills'} ({filteredSkills.length})
           </button>
           <button disabled={!selectedSkills.size || Boolean(batchDeleting)} onClick={() => setSelectedSkills(new Set())}
             className="rounded-lg bg-slate-800 px-2.5 py-1.5 disabled:opacity-40">清空选择</button>
-          <button disabled={!selectedSkills.size || !managedSkillAgents.length || Boolean(batchDeleting)} onClick={() => setShowDistribution(true)}
+          <button disabled={!selectedSkills.size || !managedSkillAgents.length || Boolean(batchDeleting)} onClick={() => setDistributionMode('bind')}
             className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-white disabled:opacity-40">分发到 Agent</button>
+          <button disabled={!selectedSkills.size || !managedSkillAgents.length || Boolean(batchDeleting)} onClick={() => setDistributionMode('unbind')}
+            className="rounded-lg bg-amber-600 hover:bg-amber-500 px-3 py-1.5 text-white disabled:opacity-40">批量解绑</button>
           <button
             disabled={!selectedSkills.size || Boolean(batchDeleting)}
             onClick={handleBatchDeleteSkills}
@@ -420,10 +479,22 @@ export const SkillsPage: React.FC = () => {
       {filteredSkills.length === 0 ? (
         <div className="p-12 rounded-2xl bg-slate-900/50 border border-slate-800/80 text-center space-y-3">
           <Sparkles className="w-8 h-8 text-indigo-400/60 mx-auto" />
-          <div className="text-sm text-slate-300">暂无已托管的 Skill</div>
-          <p className="text-xs text-slate-500 max-w-md mx-auto">
-            点击右上角「安装 Skill」粘贴 GitHub 仓库/子目录链接或导入本地文件夹，也可在 Agents 页面扫描接管你电脑上已有的 Skills。
-          </p>
+          <div className="text-sm text-slate-300">
+            {skills.length > 0 ? '没有符合筛选条件的 Skill' : '暂无已托管的 Skill'}
+          </div>
+          {skills.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => { setSearch(''); setStatusFilter('all'); resetPage(); }}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+            >
+              重置搜索与筛选
+            </button>
+          ) : (
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              点击右上角「安装 Skill」粘贴 GitHub 仓库/子目录链接或导入本地文件夹，也可在 Agents 页面扫描接管你电脑上已有的 Skills。
+            </p>
+          )}
         </div>
       ) : (
         <div className="space-y-3">
@@ -453,6 +524,14 @@ export const SkillsPage: React.FC = () => {
                       {skill.isDirty && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 flex items-center gap-1">
                           <AlertTriangle className="w-3 h-3" /> 本地有修改
+                        </span>
+                      )}
+                      {skill.stubReason && (
+                        <span
+                          title={skill.stubReason}
+                          className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 flex items-center gap-1"
+                        >
+                          <AlertTriangle className="w-3 h-3" /> 空壳占位
                         </span>
                       )}
                     </div>
@@ -534,7 +613,13 @@ export const SkillsPage: React.FC = () => {
                     </button>
                     <button
                       onClick={async () => {
-                        if (!window.confirm(`确定卸载 Skill「${skill.slug}」并移除所有受管软链？`)) return;
+                        const confirmed = await askConfirm({
+                          title: '卸载 Skill',
+                          message: `确定卸载 Skill「${skill.slug}」并移除所有受管软链？`,
+                          confirmLabel: '确认卸载',
+                          tone: 'danger',
+                        });
+                        if (!confirmed) return;
                         await api.uninstallSkill(skill.id, true);
                         await Promise.all([refreshSkills(), refreshAgents()]);
                         pushToast('success', `已卸载 ${skill.slug}`);
@@ -588,9 +673,14 @@ export const SkillsPage: React.FC = () => {
 
       <Pagination label="Skills 分页" {...pagination} />
 
-      {showDistribution && (
-        <SkillDistributionDialog agents={managedSkillAgents} skillIds={[...selectedSkills]}
-          onClose={() => setShowDistribution(false)} onComplete={() => Promise.all([refreshSkills(), refreshAgents()])} />
+      {distributionMode && (
+        <SkillDistributionDialog
+          agents={managedSkillAgents}
+          skillIds={[...selectedSkills]}
+          initialMode={distributionMode}
+          onClose={() => setDistributionMode(null)}
+          onComplete={() => Promise.all([refreshSkills(), refreshAgents()])}
+        />
       )}
 
       {/* 安装 Skill 弹窗 */}

@@ -170,6 +170,7 @@ export interface SkillItemDto {
   updateAvailable: boolean;
   lastCheckedAt: string | null;
   isDirty: boolean;
+  stubReason?: string | null;
   activePath: string;
   bindings: AgentBindingDto[];
   createdAt: string;
@@ -321,6 +322,7 @@ export interface SkillDistributionRequest {
   operationId: string;
   agentId: string;
   skillIds: string[];
+  mode?: 'bind' | 'unbind';
 }
 
 export interface SkillDistributionProgress {
@@ -415,7 +417,10 @@ export interface DoctorIssueDto {
     | 'missing_runtime'
     | 'missing_secret'
     | 'universal_overlap'
-    | 'config_missing';
+    | 'config_missing'
+    | 'skill_stub'
+    | 'context_budget'
+    | 'stray_files';
   title: string;
   description: string;
   fixable: boolean;

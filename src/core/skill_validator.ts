@@ -257,3 +257,56 @@ function hasShebang(filePath: string): boolean {
     return false;
   }
 }
+
+const stubReasonCache = new Map<string, { sig: string; reason: string | null }>();
+
+/**
+ * 识别明显不可直接执行的空壳/占位 Skill（基于文件元数据缓存，重复调用零文件内容读取）：
+ * 1. OpenDesign catalog-only 索引条目（仅含目录说明，未打包完整上游工作流）
+ * 2. 未完成的翻译 WIP 占位文件（如「日本語翻訳が必要です」）
+ */
+export function detectSkillStubReason(skillDir: string): string | null {
+  const mdPath = findSkillMd(skillDir);
+  if (!mdPath) return null;
+  let st: fs.BigIntStats;
+  try {
+    st = fs.statSync(mdPath, { bigint: true });
+  } catch {
+    return null;
+  }
+  const sig = `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
+  const cached = stubReasonCache.get(mdPath);
+  if (cached && cached.sig === sig) {
+    return cached.reason;
+  }
+
+  let reason: string | null = null;
+  // 空壳/目录占位文件通常小于 8 KB，大文件直接跳过正文读取
+  if (st.size <= 8192n) {
+    try {
+      const content = fs.readFileSync(mdPath, 'utf8');
+      const lower = content.toLowerCase();
+      if (
+        lower.includes('this catalogue entry advertises the skill') ||
+        lower.includes('catalog-only') ||
+        lower.includes('not bundled in opendesign')
+      ) {
+        reason = 'OpenDesign catalog-only 目录占位（不含完整上游工作流）';
+      } else if (
+        content.includes('日本語翻訳が必要です') ||
+        content.includes('このファイルの翻訳は実装中です')
+      ) {
+        reason = '未完成的翻译占位文件（建议切回上游主目录重新更新）';
+      }
+    } catch {
+      reason = null;
+    }
+  }
+
+  if (stubReasonCache.size >= 5000) {
+    const oldest = stubReasonCache.keys().next().value;
+    if (oldest !== undefined) stubReasonCache.delete(oldest);
+  }
+  stubReasonCache.set(mdPath, { sig, reason });
+  return reason;
+}

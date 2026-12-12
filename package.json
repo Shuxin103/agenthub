@@ -1,6 +1,6 @@
 {
   "name": "agenthub",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Local MCP & Skills unified manager for AI coding agents",
   "main": "dist-electron/electron/main.js",
   "author": "AgentHub",

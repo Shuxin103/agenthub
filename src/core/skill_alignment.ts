@@ -100,6 +100,25 @@ export function normalizeSkillSlug(slug: string): string {
   return keys.length > 1 ? keys[keys.length - 1] : keys[0];
 }
 
+/**
+ * 评估 Skill 仓库子路径的规范性优先级：
+ * - 根目录 skills/、.claude/skills/、.agents/skills/ 最高
+ * - docs/<locale>/、i18n/、locales/ 等翻译/文档目录显著降权，避免字母序压过主目录
+ */
+export function subpathPriorityScore(subpath: string): number {
+  const norm = subpath.replace(/^\/+|\/+$/g, '');
+  if (!norm) return 20;
+  if (
+    /(?:^|\/)(?:docs|i18n|locales?|translations?)\/(?:[a-z]{2}(?:-[a-z0-9]{2,4})?)(?:\/|$)/i.test(norm) ||
+    /^docs\//i.test(norm)
+  ) {
+    return -100;
+  }
+  if (/^(?:\.claude\/|\.agents\/)?skills\//i.test(norm)) return 30;
+  if (/^library\/.+\/skills\//i.test(norm)) return 15;
+  return 0;
+}
+
 export function extractGitHubReposFromText(text: string): string[] {
   const found = new Set<string>();
   const regex = /https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/gi;
@@ -394,18 +413,20 @@ export async function previewGitHubSkillAlignment(params: {
         const repoLower = hit.fullName.toLowerCase();
         const mentioned = mentionedRepos.has(repoLower);
         const exactSlug = sanitizeSlug(skill.slug) === sanitizeSlug(hit.slug);
+        const isLocalized = subpathPriorityScore(hit.subpath) < 0;
+        const baseReason = mentioned
+          ? 'SKILL.md 正文引用了该仓库且目录名完全一致'
+          : exactSlug
+            ? '本地目录名与远端 Skill 名称完全一致'
+            : `去前缀/名称归一化 (${normSlug}) 与远端 Skill 名称一致`;
         pushCandidate({
           repoFullName: hit.fullName,
           repoUrl: hit.repoUrl,
           branch: hit.branch,
           subpath: hit.subpath,
           remoteSlug: hit.slug,
-          confidence: mentioned ? 'exact' : 'high',
-          reason: mentioned
-            ? 'SKILL.md 正文引用了该仓库且目录名完全一致'
-            : exactSlug
-              ? '本地目录名与远端 Skill 名称完全一致'
-              : `去前缀/名称归一化 (${normSlug}) 与远端 Skill 名称一致`,
+          confidence: isLocalized ? 'medium' : mentioned ? 'exact' : 'high',
+          reason: isLocalized ? `${baseReason}（文档/翻译子目录，优先级已降权）` : baseReason,
         });
       }
 
@@ -428,11 +449,19 @@ export async function previewGitHubSkillAlignment(params: {
     }
 
     if (candidates.length > 0) {
-      candidates.sort(
-        (a, b) =>
-          CONFIDENCE_RANK[b.confidence] - CONFIDENCE_RANK[a.confidence] ||
-          a.repoFullName.localeCompare(b.repoFullName)
-      );
+      candidates.sort((a, b) => {
+        const aScore = subpathPriorityScore(a.subpath);
+        const bScore = subpathPriorityScore(b.subpath);
+        const aNonLocal = aScore >= 0 ? 1 : 0;
+        const bNonLocal = bScore >= 0 ? 1 : 0;
+        if (bNonLocal !== aNonLocal) return bNonLocal - aNonLocal;
+        if (CONFIDENCE_RANK[b.confidence] !== CONFIDENCE_RANK[a.confidence]) {
+          return CONFIDENCE_RANK[b.confidence] - CONFIDENCE_RANK[a.confidence];
+        }
+        if (bScore !== aScore) return bScore - aScore;
+        if (a.subpath.length !== b.subpath.length) return a.subpath.length - b.subpath.length;
+        return a.repoFullName.localeCompare(b.repoFullName);
+      });
       matches.push({
         assetId: skill.id,
         slug: skill.slug,

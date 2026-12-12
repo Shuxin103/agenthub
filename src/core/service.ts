@@ -24,7 +24,6 @@ import type {
   CreateRuleRequest,
   CustomAgentInput,
   DiscoveredAssetDto,
-  DoctorIssueDto,
   DoctorReportDto,
   GitHubDiscoveredSkillDto,
   GitHubMcpRepoInspectDto,
@@ -77,14 +76,14 @@ import {
   type PlatformEnv,
 } from './registry/agents';
 import { HubDatabase, type AssetRow, type AgentBindingRow, type AssetVersionRow, type ManagedAgentRow } from './db/database';
-import { detectAgentInstalled, probeRuntimeVersion, scanUnmanagedAssetsInAgents } from './detector';
+import { detectAgentInstalled, scanUnmanagedAssetsInAgents } from './detector';
 import { LinkEngine } from './linker';
 import { McpConfigPatcher, readExistingMcpEntries, translateMcpEntry, type McpPatchTarget } from './mcp_patcher';
 import { testMcpServerHealth } from './mcp_tester';
 import { SecretVault, type SecretCipher } from './secrets';
 import {
+  detectSkillStubReason,
   findSkillMd,
-  inspectSkillDirLayout,
   readSkillMetadataSync,
   validateAndPrepareSkillDir,
 } from './skill_validator';
@@ -92,6 +91,7 @@ import {
   buildUpdateDiffPreview,
   checkRemoteLatestVersion,
   deriveSlugFromSource,
+  fetchGitHubRepoHeadSha,
   fetchSourceIntoStaging,
   parseGitHubUrl,
   sanitizeSlug,
@@ -106,10 +106,9 @@ import {
   discoverLocalAlignmentHints,
   previewGitHubSkillAlignment,
 } from './skill_alignment';
-import {
-  buildSkillDuplicateGroups,
-  type SkillDedupeCandidate,
-} from './skill_dedupe';
+import { deleteBackupSnapshots, runMonthlyFullBackupIfDue } from './services/backup_service';
+import { runDoctorDiagnostics } from './services/doctor_service';
+import { mergeDuplicateManagedSkills, scanDuplicateManagedSkills } from './services/skill_dedupe_service';
 import {
   inspectGitHubMcpRepo,
   searchGitHubMcps,
@@ -1101,207 +1100,25 @@ export class AgentHubService {
 
   // ==================== Skills 去重整理 ====================
 
-  async scanDuplicateSkills(): Promise<ScanDuplicateSkillsResponse> {
-    const rows = this.db.listAssets('skill');
-    const agentIds = this.db.listAgents().map((a) => a.id);
-    const candidates: SkillDedupeCandidate[] = [];
-
-    for (let i = 0; i < rows.length; i++) {
-      if (i > 0 && i % 30 === 0) await yieldTurn();
-      const row = rows[i];
-      const versions = this.db.listVersions(row.id);
-      const curVer = versions.find((v) => v.id === row.current_version_id) ?? versions[0] ?? null;
-      const activePath = this.store.getActivePath('skill', row.slug);
-
-      let canonicalHash = '';
-      let isDirty = false;
-      if (curVer) {
-        const storeDir = this.store.resolveStoreRelPath(curVer.store_rel_path);
-        if (fs.existsSync(storeDir)) {
-          canonicalHash = this.store.computeDirectoryHash(storeDir, 'en-US');
-          isDirty = !this.store.matchesDirectoryHash(storeDir, curVer.content_hash);
-        }
-      }
-
-      const bindings = this.db.listBindingsByAsset(row.id).map((b) => ({
-        agentId: b.agent_id,
-        targetPath: b.target_path,
-        linkMode: b.link_mode,
-        status: this.linker.inspectBindingStatus({
-          targetPath: b.target_path,
-          expectedActivePath: activePath,
-          linkMode: b.link_mode,
-          lastSyncedHash: b.last_synced_hash,
-        }),
-      }));
-
-      candidates.push({
-        assetId: row.id,
-        slug: row.slug,
-        displayName: row.display_name,
-        sourceType: row.source_type,
-        sourceUrl: row.source_url,
-        sourceRef: row.source_ref,
-        sourceSubpath: row.source_subpath,
-        canonicalHash,
-        isDirty,
-        updatedAt: row.updated_at,
-        bindings,
-      });
-    }
-
-    return buildSkillDuplicateGroups(candidates, agentIds);
+  scanDuplicateSkills(): Promise<ScanDuplicateSkillsResponse> {
+    return scanDuplicateManagedSkills({
+      db: this.db,
+      store: this.store,
+      linker: this.linker,
+      canSync: (binding, kind) => this.canSync(binding, kind),
+    });
   }
 
-  async mergeDuplicateSkills(plans: MergeDuplicateSkillPlan[]): Promise<MergeDuplicateSkillsResult> {
-    let mergedGroups = 0;
-    let removedSkills = 0;
-    let repointedBindings = 0;
-    let inheritedSources = 0;
-    const errors: string[] = [];
-
-    const chunkSize = 20;
-    for (let start = 0; start < plans.length; start += chunkSize) {
-      if (start > 0) await yieldTurn();
-      const chunk = plans.slice(start, start + chunkSize);
-
-      this.db.batchWrites(() => {
-        for (const plan of chunk) {
-          const primary = this.db.getAsset(plan.primaryAssetId);
-          if (!primary || primary.kind !== 'skill') {
-            errors.push(`主 Skill 不存在 (${plan.primaryAssetId})`);
-            continue;
-          }
-          const primaryActivePath = this.store.getActivePath('skill', primary.slug);
-          if (!fs.existsSync(primaryActivePath)) {
-            errors.push(`主 Skill「${primary.slug}」激活目录不存在，已跳过`);
-            continue;
-          }
-
-          const dupIds = [...new Set(plan.duplicateAssetIds)].filter((id) => id !== primary.id);
-          if (dupIds.length === 0) continue;
-
-          let groupMergedAny = false;
-          let primaryHasRemote =
-            (primary.source_type === 'github' || primary.source_type === 'git') &&
-            Boolean(primary.source_url?.trim());
-
-          for (const dupId of dupIds) {
-            const dup = this.db.getAsset(dupId);
-            if (!dup || dup.kind !== 'skill') continue;
-
-            try {
-              const dupActivePath = this.store.getActivePath('skill', dup.slug);
-              const dupBindings = this.db.listBindingsByAsset(dup.id);
-
-              // 权限守卫：若某副本挂载在已停管 Agent 上，禁止擅自改写该 Agent 目录
-              const blockedBinding = dupBindings.find((b) => !this.canSync(b, 'skill'));
-              if (blockedBinding) {
-                errors.push(
-                  `「${dup.slug}」挂载在未开启 Skills 纳管权限的 ${blockedBinding.agent_id}，已跳过合并`
-                );
-                continue;
-              }
-
-              // 若主项缺少远端上游而副本已有上游来源，自动继承
-              if (
-                !primaryHasRemote &&
-                (dup.source_type === 'github' || dup.source_type === 'git') &&
-                dup.source_url?.trim()
-              ) {
-                this.db.updateAsset(primary.id, {
-                  source_type: dup.source_type,
-                  source_url: dup.source_url,
-                  source_ref: dup.source_ref,
-                  source_subpath: dup.source_subpath,
-                });
-                primaryHasRemote = true;
-                inheritedSources++;
-              }
-
-              // 将副本的每个 Agent 软链/副本原子重指到主 Skill 的 activePath
-              for (const b of dupBindings) {
-                const existingOnPrimary = this.db.getBinding(
-                  primary.id,
-                  b.agent_id,
-                  b.scope,
-                  b.project_root
-                );
-                if (existingOnPrimary) {
-                  if (path.resolve(b.target_path) !== path.resolve(existingOnPrimary.target_path)) {
-                    this.linker.unbindDirectoryFromAgent({
-                      targetPath: b.target_path,
-                      expectedActivePath: dupActivePath,
-                      linkMode: b.link_mode,
-                      materializeBeforeUnbind: false,
-                      lastSyncedHash: b.last_synced_hash,
-                    });
-                  }
-                  this.db.deleteBinding(dup.id, b.agent_id, b.scope, b.project_root);
-                  continue;
-                }
-
-                const repointed = this.linker.repointDirectoryBinding({
-                  targetPath: b.target_path,
-                  oldActivePath: dupActivePath,
-                  newActivePath: primaryActivePath,
-                  linkMode:
-                    b.link_mode === 'copy_sync'
-                      ? 'copy_sync'
-                      : b.link_mode === 'junction'
-                        ? 'junction'
-                        : 'symlink',
-                  lastSyncedHash: b.last_synced_hash,
-                });
-
-                this.db.deleteBinding(dup.id, b.agent_id, b.scope, b.project_root);
-                this.db.upsertBinding({
-                  assetId: primary.id,
-                  agentId: b.agent_id,
-                  scope: b.scope,
-                  projectRoot: b.project_root,
-                  targetPath: b.target_path,
-                  linkMode: repointed.actualMode,
-                  lastSyncedHash: repointed.syncedHash,
-                  originalState: b.original_state,
-                  previousFileHash: b.previous_file_hash,
-                  status: 'active',
-                });
-                repointedBindings++;
-              }
-
-              // 清理副本 active 软链、store 目录与数据库记录
-              if (this.store.existsLstat(dupActivePath)) {
-                fs.unlinkSync(dupActivePath);
-              }
-              this.store.removeDirSafe(path.join(this.store.paths.storeSkills, dup.slug));
-              this.db.deleteAsset(dup.id);
-              removedSkills++;
-              groupMergedAny = true;
-            } catch (err) {
-              errors.push(`合并「${dup.slug}」→「${primary.slug}」失败：${(err as Error).message}`);
-            }
-          }
-
-          if (groupMergedAny) mergedGroups++;
-        }
-      });
-    }
-
-    this.db.addLog({
-      action: 'dedupe_skills',
-      targetSummary: `去重合并 ${mergedGroups} 组（清理 ${removedSkills} 个重复副本，迁移 ${repointedBindings} 个 Agent 绑定）`,
-      success: errors.length === 0,
-      detail: errors.length > 0 ? { errors } : undefined,
-    });
-
-    return {
-      mergedGroups,
-      removedSkills,
-      repointedBindings,
-      inheritedSources,
-      errors,
-    };
+  mergeDuplicateSkills(plans: MergeDuplicateSkillPlan[]): Promise<MergeDuplicateSkillsResult> {
+    return mergeDuplicateManagedSkills(
+      {
+        db: this.db,
+        store: this.store,
+        linker: this.linker,
+        canSync: (binding, kind) => this.canSync(binding, kind),
+      },
+      plans
+    );
   }
 
   // ==================== Skills 完整管理 ====================
@@ -1408,6 +1225,7 @@ export class AgentHubService {
       updateAvailable: row.update_available === 1,
       lastCheckedAt: row.last_checked_at,
       isDirty,
+      stubReason: detectSkillStubReason(activePath),
       activePath,
       bindings,
       createdAt: row.created_at,
@@ -1631,12 +1449,17 @@ export class AgentHubService {
     request: SkillDistributionRequest,
     onProgress?: (progress: SkillDistributionProgress) => void
   ): Promise<SkillDistributionResult> {
+    const mode = request.mode ?? 'bind';
     if (!Array.isArray(request.skillIds) || request.skillIds.some((id) => typeof id !== 'string' || !id)) {
-      throw new Error('请选择要分发的 Skills');
+      throw new Error(mode === 'unbind' ? '请选择要解绑的 Skills' : '请选择要分发的 Skills');
     }
     const ids = [...new Set(request.skillIds)];
-    if (!ids.length) throw new Error('请选择要分发的 Skills');
-    if (this.skillDistributionActive) throw new Error('已有 Skills 分发任务正在执行');
+    if (!ids.length) throw new Error(mode === 'unbind' ? '请选择要解绑的 Skills' : '请选择要分发的 Skills');
+    if (this.skillDistributionActive) throw new Error('已有 Skills 分发或解绑任务正在执行');
+
+    if (mode === 'unbind') {
+      return this.unbindSkillsBatch(request.operationId, request.agentId, ids, onProgress);
+    }
 
     const agent = this.assertAgentPermission(request.agentId, 'skill');
     const directory = agent.effectiveSkillsPath;
@@ -1686,6 +1509,76 @@ export class AgentHubService {
         }
         result.linked += linkedInChunk.length;
         onProgress?.({ operationId: request.operationId, processed, total: ids.length });
+      }
+    } catch (error) {
+      result.stopped = (error as Error).message;
+    } finally {
+      this.skillDistributionActive = false;
+    }
+    return result;
+  }
+
+  private async unbindSkillsBatch(
+    operationId: string,
+    agentId: string,
+    ids: string[],
+    onProgress?: (progress: SkillDistributionProgress) => void
+  ): Promise<SkillDistributionResult> {
+    const targets =
+      agentId === '__all__'
+        ? this.listAgents().filter((a) => a.manageSkills && a.supportsSkills)
+        : [this.assertAgentPermission(agentId, 'skill')];
+    if (targets.length === 0) {
+      throw new Error('没有已开启 Skills 托管的 Agent');
+    }
+
+    const result: SkillDistributionResult = { total: ids.length, linked: 0, alreadyLinked: 0, issues: [] };
+    let processed = 0;
+    let totalRemovedBindings = 0;
+    this.skillDistributionActive = true;
+
+    try {
+      while (processed < ids.length) {
+        await yieldTurn();
+        const deadline = performance.now() + 18;
+        this.db.batchWrites(() => {
+          let chunkOps = 0;
+          do {
+            const assetId = ids[processed++];
+            const asset = this.db.getAsset(assetId);
+            if (!asset || asset.kind !== 'skill') {
+              result.issues.push({ assetId, name: assetId, reason: '找不到此 Skill' });
+              continue;
+            }
+            let unboundAny = false;
+            for (const target of targets) {
+              const existing = this.db.getBinding(asset.id, target.id);
+              if (!existing) continue;
+              try {
+                this.toggleSkillBinding({ assetId: asset.id, agentId: target.id, enabled: false });
+                unboundAny = true;
+                totalRemovedBindings++;
+                chunkOps++;
+              } catch (error) {
+                result.issues.push({
+                  assetId: asset.id,
+                  name: asset.display_name || asset.slug,
+                  reason: `${target.name}: ${(error as Error).message}`,
+                });
+              }
+            }
+            if (unboundAny) result.linked++;
+            else result.alreadyLinked++;
+          } while (processed < ids.length && chunkOps < 50 && performance.now() < deadline);
+        });
+        onProgress?.({ operationId, processed, total: ids.length });
+      }
+      if (totalRemovedBindings > 0) {
+        this.db.addLog({
+          action: 'batch_unbind',
+          targetSummary: `批量解绑 ${result.linked} 个 Skills（移除 ${totalRemovedBindings} 条 ${agentId === '__all__' ? '全部受管 Agent' : targets[0].name} 软链，托管库已保留）`,
+          success: true,
+        });
       }
     } catch (error) {
       result.stopped = (error as Error).message;
@@ -3049,6 +2942,37 @@ export class AgentHubService {
     const githubToken = this.vault.get('system:github_token');
     const results: UpdateCheckResultDto[] = [];
 
+    // 批量预检：对同一 GitHub 仓库包含 >=2 个 Skill 的大仓，先查一次仓库 HEAD SHA
+    // 若本地已安装的 commit_sha 等于仓库最新 HEAD，则该子目录不可能有更新，直接跳过逐项 API 请求
+    const repoGroups = new Map<string, { owner: string; repo: string; branch?: string; count: number }>();
+    for (const asset of targets) {
+      if (asset.kind !== 'skill' || asset.source_type !== 'github' || !asset.source_url) continue;
+      const parsed = parseGitHubUrl(asset.source_url);
+      if (!parsed) continue;
+      const branch = asset.source_ref || parsed.branch;
+      const key = `${parsed.owner.toLowerCase()}/${parsed.repo.toLowerCase()}@@${branch ?? ''}`;
+      const g = repoGroups.get(key);
+      if (g) g.count++;
+      else repoGroups.set(key, { owner: parsed.owner, repo: parsed.repo, branch, count: 1 });
+    }
+    const multiSkillRepos = [...repoGroups.entries()].filter(([, g]) => g.count >= 2);
+    const repoHeadMap = new Map<string, { commitSha: string; message: string | null }>();
+    const repoConcurrency = 5;
+    for (let i = 0; i < multiSkillRepos.length; i += repoConcurrency) {
+      const slice = multiSkillRepos.slice(i, i + repoConcurrency);
+      await Promise.all(
+        slice.map(async ([key, g]) => {
+          const head = await fetchGitHubRepoHeadSha({
+            owner: g.owner,
+            repo: g.repo,
+            branch: g.branch,
+            githubToken,
+          });
+          if (head) repoHeadMap.set(key, head);
+        })
+      );
+    }
+
     // 限制并发度为 5，防止触发上游限流
     const concurrency = 5;
     for (let i = 0; i < targets.length; i += concurrency) {
@@ -3075,6 +2999,34 @@ export class AgentHubService {
               latestMessage: '本地托管资产',
               updateAvailable: false,
             };
+          }
+
+          // 同仓 HEAD 预检命中：仓库最新提交与本地已安装提交一致 -> 直接跳过单条 API 请求
+          if (asset.kind === 'skill' && asset.source_type === 'github' && asset.source_url && curVer?.commit_sha) {
+            const parsed = parseGitHubUrl(asset.source_url);
+            if (parsed) {
+              const branch = asset.source_ref || parsed.branch;
+              const key = `${parsed.owner.toLowerCase()}/${parsed.repo.toLowerCase()}@@${branch ?? ''}`;
+              const head = repoHeadMap.get(key);
+              if (head && head.commitSha === curVer.commit_sha) {
+                const now = new Date().toISOString();
+                this.db.updateAsset(asset.id, {
+                  latest_remote_ver: head.commitSha.slice(0, 7),
+                  latest_remote_msg: head.message ?? asset.latest_remote_msg,
+                  update_available: 0,
+                  last_checked_at: now,
+                });
+                return {
+                  assetId: asset.id,
+                  slug: asset.slug,
+                  kind: asset.kind,
+                  currentVersion: currentLabel,
+                  latestVersion: head.commitSha.slice(0, 7),
+                  latestMessage: head.message ?? asset.latest_remote_msg,
+                  updateAvailable: false,
+                };
+              }
+            }
           }
 
           try {
@@ -3400,179 +3352,13 @@ export class AgentHubService {
 
   // ==================== Doctor 健康体检与一键修复 ====================
 
-  async runDoctor(): Promise<DoctorReportDto> {
-    const [git, node, npm, python, uv] = await Promise.all([
-      probeRuntimeVersion('git'),
-      probeRuntimeVersion('node'),
-      probeRuntimeVersion(process.platform === 'win32' ? 'npm.cmd' : 'npm'),
-      probeRuntimeVersion('python3'),
-      probeRuntimeVersion('uv'),
-    ]);
-
-    const issues: DoctorIssueDto[] = [];
-
-    if (!git) {
-      issues.push({
-        id: 'runtime:git',
-        severity: 'error',
-        category: 'missing_runtime',
-        title: '未检测到 Git',
-        description: '从 GitHub / Git 安装和升级 Skills 需要本机安装 git',
-        fixable: false,
-      });
-    }
-
-    // 检查 Universal Skills 重叠提醒
-    const agents = this.listAgents();
-    const universalAgent = agents.find((a) => a.id === 'universal-agents');
-    if (universalAgent?.manageSkills) {
-      const overlapped = agents.filter((a) => a.manageSkills && a.readsUniversalSkills);
-      if (overlapped.length > 0) {
-        issues.push({
-          id: 'universal:overlap',
-          severity: 'info',
-          category: 'universal_overlap',
-          title: 'Universal 目录与专属目录同时启用',
-          description: `${overlapped.map((o) => o.name).join('、')} 会自动读取 ~/.agents/skills，建议同一 Skill 不要同时挂载到 Universal 和它们的专属目录`,
-          fixable: false,
-        });
-      }
-    }
-
-    // 检查全部 Skills
-    for (const skill of await this.listSkillsResponsive()) {
-      const layout = inspectSkillDirLayout(skill.activePath);
-      if (layout.status === 'empty') {
-        issues.push({
-          id: `skill_md:${skill.id}`,
-          severity: 'warning',
-          category: 'missing_skill_md',
-          title: `Skill「${skill.slug}」是空目录（无任何文件）`,
-          description: `路径 ${skill.activePath} 为空目录，不含 SKILL.md 或任何文件，建议在 Skills 中心清理`,
-          fixable: false,
-        });
-      } else if (layout.status === 'nested_skill_md') {
-        const preview = layout.nestedPaths.slice(0, 2).join('、') + (layout.nestedPaths.length > 2 ? ' 等' : '');
-        issues.push({
-          id: `skill_md:${skill.id}`,
-          severity: 'warning',
-          category: 'missing_skill_md',
-          title: `Skill「${skill.slug}」根目录缺少 SKILL.md（子目录中存在）`,
-          description: `在子目录中发现 ${preview}，可能是未展开的源码包或整仓；多数 Agent 只识别根目录下的 SKILL.md`,
-          fixable: false,
-        });
-      } else if (layout.status === 'missing_skill_md') {
-        issues.push({
-          id: `skill_md:${skill.id}`,
-          severity: 'warning',
-          category: 'missing_skill_md',
-          title: `Skill「${skill.slug}」缺少 SKILL.md`,
-          description: `路径 ${skill.activePath} 中未找到 SKILL.md，多数 Agent 将忽略该目录`,
-          fixable: false,
-        });
-      }
-      if (skill.isDirty) {
-        issues.push({
-          id: `dirty:${skill.id}`,
-          severity: 'warning',
-          category: 'dirty_skill',
-          title: `Skill「${skill.slug}」存在本地手动修改`,
-          description: '当前目录内容与安装快照不一致，升级前将触发保护确认',
-          fixable: false,
-        });
-      }
-      for (const b of skill.bindings) {
-        if (b.status === 'broken' || b.status === 'conflict') {
-          issues.push({
-            id: `rebind_skill:${skill.id}:${b.agentId}`,
-            severity: 'error',
-            category: 'broken_symlink',
-            title: `Skill「${skill.slug}」在 ${b.agentId} 的软链接失效 (${b.status})`,
-            description: `目标路径 ${b.targetPath} 未正确指向 ${skill.activePath}`,
-            fixable: true,
-            meta: { assetId: skill.id, agentId: b.agentId },
-          });
-        }
-      }
-    }
-
-    // 检查全部 MCP
-    for (const mcp of await this.listMcpsResponsive()) {
-      for (const envItem of mcp.mcpConfig.envSchema) {
-        if (envItem.required && envItem.secret && !mcp.secretKeysSet.includes(envItem.key)) {
-          issues.push({
-            id: `secret:${mcp.id}:${envItem.key}`,
-            severity: 'warning',
-            category: 'missing_secret',
-            title: `MCP「${mcp.slug}」缺少必填密钥 ${envItem.key}`,
-            description: '请在 MCP 中心填写该环境变量密钥并保存同步',
-            fixable: false,
-          });
-        }
-      }
-      for (const b of mcp.bindings) {
-        if (b.status === 'broken') {
-          issues.push({
-            id: `rebind_mcp:${mcp.id}:${b.agentId}`,
-            severity: 'error',
-            category: 'config_missing',
-            title: `MCP「${mcp.slug}」未出现在 ${b.agentId} 配置文件中`,
-            description: `配置文件 ${b.targetPath} 中缺失该受管条目，可一键重新写入`,
-            fixable: true,
-            meta: { assetId: mcp.id, agentId: b.agentId },
-          });
-        } else if (b.status === 'dirty') {
-          issues.push({
-            id: `dirty_mcp:${mcp.id}:${b.agentId}`,
-            severity: 'warning',
-            category: 'config_missing',
-            title: `MCP「${mcp.slug}」在 ${b.agentId} 侧有外部修改`,
-            description: `配置文件 ${b.targetPath} 中的条目与上次同步不一致，请在 MCP 服务页面选择「以 Agent 侧配置重新接管」或「备份后覆盖升级」`,
-            fixable: false,
-            meta: { assetId: mcp.id, agentId: b.agentId },
-          });
-        }
-      }
-    }
-
-    // 检查全部全局指令 (CLAUDE.md / AGENTS.md)
-    for (const rule of this.listRules()) {
-      for (const b of rule.bindings) {
-        if (b.status === 'broken' || b.status === 'conflict' || b.status === 'dirty') {
-          issues.push({
-            id: `rebind_rule:${rule.id}:${b.agentId}`,
-            severity: b.status === 'dirty' ? 'warning' : 'error',
-            category: 'broken_rule_link',
-            title: `全局指令「${rule.displayName}」在 ${b.agentId} 的链接异常 (${b.status})`,
-            description: `目标路径 ${b.targetPath} 未正确同步自 ${rule.activePath}`,
-            fixable: true,
-            meta: { assetId: rule.id, agentId: b.agentId },
-          });
-        }
-      }
-    }
-
-    // 按严重级别和类别封顶扣分，避免同类非致命警告把健康分扣成 0
-    const categoryPenalty = new Map<string, number>();
-    let hasError = false;
-    for (const issue of issues) {
-      if (issue.severity === 'info') continue;
-      if (issue.severity === 'error') hasError = true;
-      const key = `${issue.severity}:${issue.category}`;
-      const step = issue.severity === 'error' ? 18 : 5;
-      const cap = issue.severity === 'error' ? 54 : 15;
-      categoryPenalty.set(key, Math.min(cap, (categoryPenalty.get(key) ?? 0) + step));
-    }
-    const penalty = Array.from(categoryPenalty.values()).reduce((acc, v) => acc + v, 0);
-    const rawScore = Math.max(0, 100 - penalty);
-    const score = hasError ? rawScore : Math.max(60, rawScore);
-
-    return {
-      score,
-      checkedAt: new Date().toISOString(),
-      runtimes: { git, node, npm, python, uv },
-      issues,
-    };
+  runDoctor(): Promise<DoctorReportDto> {
+    return runDoctorDiagnostics({
+      listAgents: () => this.listAgents(),
+      listSkillsResponsive: () => this.listSkillsResponsive(),
+      listMcpsResponsive: () => this.listMcpsResponsive(),
+      listRules: () => this.listRules(),
+    });
   }
 
   fixDoctorIssue(issueId: string): void {
@@ -3671,99 +3457,15 @@ export class AgentHubService {
     freedBytes: number;
     failed: Array<{ path: string; error: string }>;
   } {
-    const res = this.store.deleteBackups(paths);
-    if (res.deleted > 0) {
-      const freedMb = (res.freedBytes / 1024 / 1024).toFixed(2);
-      this.db.addLog({
-        action: 'delete_backups',
-        targetSummary: `删除 ${res.deleted} 份备份快照，释放 ${freedMb} MB`,
-        success: res.failed.length === 0,
-        detail: res.failed.length > 0 ? { failed: res.failed } : undefined,
-      });
-    }
-    return res;
+    return deleteBackupSnapshots(this.store, this.db, paths);
   }
 
-  /**
-   * 每月（30 天）自动整库压缩备份：将 db.sqlite、settings.json 与 store/ 归档至自动快照目录，并自动清理超过 3 份的旧月度备份
-   */
-  async runMonthlyBackupIfDue(force = false): Promise<{
+  runMonthlyBackupIfDue(force = false): Promise<{
     ran: boolean;
     backupPath?: string;
     skippedReason?: string;
   }> {
-    const settings = this.store.readSettings();
-    if (!force && settings.monthlyAutoBackup === false) {
-      return { ran: false, skippedReason: 'disabled' };
-    }
-    const intervalMs = 30 * 24 * 60 * 60 * 1000;
-    if (!force && settings.lastMonthlyBackupAt) {
-      const elapsed = Date.now() - Date.parse(settings.lastMonthlyBackupAt);
-      if (Number.isFinite(elapsed) && elapsed < intervalMs) {
-        return { ran: false, skippedReason: 'not_due' };
-      }
-    }
-
-    const rawRootDir = settings.snapshotDirectory ?? this.store.paths.backups;
-    fs.mkdirSync(rawRootDir, { recursive: true });
-    const rootDir = fs.realpathSync(rawRootDir);
-    const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const rand = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
-    const backupFolder = path.join(rootDir, `${ts}_monthly_full-${rand}`);
-    fs.mkdirSync(backupFolder, { recursive: true });
-
-    const archivePath = path.join(backupFolder, 'agenthub-monthly-backup.tar.gz');
-    const entriesToPack = ['db.sqlite', 'settings.json', 'store'].filter((name) =>
-      fs.existsSync(path.join(this.store.paths.root, name))
-    );
-
-    try {
-      if (entriesToPack.length > 0) {
-        await execFileAsync(
-          'tar',
-          ['-czf', archivePath, '--exclude=.DS_Store', '-C', this.store.paths.root, ...entriesToPack],
-          { timeout: 180_000 }
-        );
-      }
-      const manifest = {
-        type: 'monthly_full',
-        createdAt: new Date().toISOString(),
-        skillsCount: this.db.listAssets('skill').length,
-        mcpsCount: this.db.listAssets('mcp').length,
-        rulesCount: this.db.listAssets('rule').length,
-        archive: path.basename(archivePath),
-        archiveBytes: fs.existsSync(archivePath) ? fs.statSync(archivePath).size : 0,
-      };
-      fs.writeFileSync(path.join(backupFolder, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
-    } catch (error) {
-      fs.rmSync(backupFolder, { recursive: true, force: true });
-      throw error;
-    }
-
-    // 仅保留最近 3 份月度整库备份，防止长期占用过多磁盘
-    try {
-      const monthlyDirs = fs
-        .readdirSync(rootDir, { withFileTypes: true })
-        .filter((e) => e.isDirectory() && /^\d{4}-\d{2}-\d{2}T.*_monthly_full-[A-Za-z0-9]{6}$/.test(e.name))
-        .map((e) => e.name)
-        .sort((a, b) => b.localeCompare(a));
-      for (const stale of monthlyDirs.slice(3)) {
-        fs.rmSync(path.join(rootDir, stale), { recursive: true, force: true });
-      }
-    } catch {
-      // ignore pruning error
-    }
-
-    const now = new Date().toISOString();
-    this.store.writeSettings({ lastMonthlyBackupAt: now });
-    this.db.addLog({
-      action: 'monthly_backup',
-      targetSummary: `月度整库备份完成（${path.basename(backupFolder)}）`,
-      backupPath: backupFolder,
-      success: true,
-    });
-
-    return { ran: true, backupPath: backupFolder };
+    return runMonthlyFullBackupIfDue(this.store, this.db, force);
   }
 
   setBackupRepository(repo: ProfileRepository & { token?: string | null }): AppSettingsDto {

@@ -36,7 +36,7 @@ const CATEGORY_LABELS: Record<AgentCategory | 'all', string> = {
 };
 
 export const AgentsPage: React.FC = () => {
-  const { agents, detectAgents, refreshAgents, refreshSkills, refreshMcps, refreshRules, pushToast } =
+  const { agents, detectAgents, refreshAgents, refreshSkills, refreshMcps, refreshRules, pushToast, askConfirm } =
     useHubStore();
   const [category, setCategory] = useState<AgentCategory | 'all'>('all');
   const [search, setSearch] = useState('');
@@ -391,7 +391,13 @@ export const AgentsPage: React.FC = () => {
                     <button
                       title="删除自定义 Agent"
                       onClick={async () => {
-                        if (!window.confirm(`确定删除自定义 Agent「${agent.name}」？`)) return;
+                        const confirmed = await askConfirm({
+                          title: '删除自定义 Agent',
+                          message: `确定删除自定义 Agent「${agent.name}」并移除对应软链？`,
+                          confirmLabel: '确认删除',
+                          tone: 'danger',
+                        });
+                        if (!confirmed) return;
                         await api.deleteCustomAgent(agent.id, true);
                         await refreshAgents();
                         pushToast('success', '已删除自定义 Agent');

@@ -17,7 +17,7 @@ import { api } from '../api';
 import { useHubStore } from '../store';
 
 export const RulesPage: React.FC = () => {
-  const { agents, rules, refreshRules, refreshAgents, pushToast, setActiveTab } = useHubStore();
+  const { agents, rules, refreshRules, refreshAgents, pushToast, setActiveTab, askConfirm } = useHubStore();
 
   const [selectedId, setSelectedId] = useState<string | null>(() => rules[0]?.id ?? null);
   const [draftContent, setDraftContent] = useState('');
@@ -223,9 +223,15 @@ export const RulesPage: React.FC = () => {
             return (
               <button
                 key={rule.id}
-                onClick={() => {
-                  if (hasUnsavedChanges && !window.confirm('当前内容尚未保存，切换将丢失未保存修改，确定切换？')) {
-                    return;
+                onClick={async () => {
+                  if (hasUnsavedChanges) {
+                    const confirmed = await askConfirm({
+                      title: '放弃未保存的修改',
+                      message: '当前内容尚未保存，切换将丢失未保存修改，确定切换？',
+                      confirmLabel: '放弃并切换',
+                      tone: 'danger',
+                    });
+                    if (!confirmed) return;
                   }
                   setSelectedId(rule.id);
                 }}
@@ -304,9 +310,13 @@ export const RulesPage: React.FC = () => {
                   </button>
                   <button
                     onClick={async () => {
-                      if (!window.confirm(`确定删除全局指令「${selectedRule.displayName}」并移除所有受管软链？`)) {
-                        return;
-                      }
+                      const confirmed = await askConfirm({
+                        title: '删除全局指令',
+                        message: `确定删除全局指令「${selectedRule.displayName}」并移除所有受管软链？`,
+                        confirmLabel: '确认删除',
+                        tone: 'danger',
+                      });
+                      if (!confirmed) return;
                       await api.deleteRule(selectedRule.id, true);
                       await Promise.all([refreshRules(), refreshAgents()]);
                       setSelectedId(null);

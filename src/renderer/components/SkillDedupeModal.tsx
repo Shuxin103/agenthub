@@ -28,7 +28,7 @@ interface Props {
 type FilterMode = 'all' | 'exact' | 'diff';
 
 export const SkillDedupeModal: React.FC<Props> = ({ open, onClose, onMerged }) => {
-  const { pushToast } = useHubStore();
+  const { pushToast, askConfirm } = useHubStore();
   const [scanning, setScanning] = useState(false);
   const [merging, setMerging] = useState(false);
   const [report, setReport] = useState<ScanDuplicateSkillsResponse | null>(null);
@@ -141,7 +141,13 @@ export const SkillDedupeModal: React.FC<Props> = ({ open, onClose, onMerged }) =
     const confirmMsg = hasDiffSelected
       ? `确定合并选中的 ${plans.length} 组（共清理 ${selectedStats.redundant} 个重复副本）？其中包含存在内容差异的组，合并后将统一指向你勾选的主版本，各 Agent 软链目录名保持不变。`
       : `确定合并选中的 ${plans.length} 组同内容 Skills（共清理 ${selectedStats.redundant} 个冗余副本）？各 Agent 目录下的软链将原子重指到同一份共享文件，不影响使用。`;
-    if (!window.confirm(confirmMsg)) return;
+    const confirmed = await askConfirm({
+      title: '确认合并重复 Skills',
+      message: confirmMsg,
+      confirmLabel: '确认合并',
+      tone: hasDiffSelected ? 'danger' : 'default',
+    });
+    if (!confirmed) return;
 
     setMerging(true);
     try {

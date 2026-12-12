@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubService } from '../service';
-import { extractNormalizedSkillKeys, normalizeSkillSlug } from '../skill_alignment';
+import { extractNormalizedSkillKeys, normalizeSkillSlug, subpathPriorityScore } from '../skill_alignment';
 
 let sandbox: string;
 let fakeHome: string;
@@ -186,5 +186,65 @@ describe('Local Skills batch alignment with GitHub', () => {
     expect(fs.readFileSync(path.join(service.getSkill(s3.id)!.activePath, 'SKILL.md'), 'utf8')).toContain(
       'Custom local notes'
     );
+  });
+
+  it('3. prefers canonical skills/ paths over localized docs/<locale>/skills/ paths in the same repo', async () => {
+    expect(subpathPriorityScore('skills/lead-intelligence')).toBeGreaterThan(
+      subpathPriorityScore('docs/ja-JP/skills/lead-intelligence')
+    );
+    expect(subpathPriorityScore('docs/es/skills/laravel-patterns')).toBeLessThan(0);
+
+    const localDir = path.join(sandbox, 'src-skills', 'lead-intelligence');
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(localDir, 'SKILL.md'),
+      '---\nname: lead-intelligence\ndescription: Lead intelligence\n---\nEnglish body\n'
+    );
+    await service.installSkill({
+      sourceType: 'local',
+      sourceUrl: localDir,
+      slug: 'lead-intelligence',
+      installDeps: false,
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === 'https://api.github.com/repos/affaan-m/everything-claude-code') {
+          return new Response(
+            JSON.stringify({
+              full_name: 'affaan-m/everything-claude-code',
+              name: 'everything-claude-code',
+              owner: { login: 'affaan-m' },
+              default_branch: 'main',
+              stargazers_count: 1000,
+              html_url: 'https://github.com/affaan-m/everything-claude-code',
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/git/trees/main?recursive=1')) {
+          return new Response(
+            JSON.stringify({
+              tree: [
+                // GitHub tree returns docs/... alphabetically BEFORE skills/...
+                { path: 'docs/es/skills/lead-intelligence/SKILL.md', type: 'blob' },
+                { path: 'docs/ja-JP/skills/lead-intelligence/SKILL.md', type: 'blob' },
+                { path: 'skills/lead-intelligence/SKILL.md', type: 'blob' },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      })
+    );
+
+    const preview = await service.previewGitHubSkillAlignment({
+      repos: ['affaan-m/everything-claude-code'],
+    });
+    expect(preview.matches).toHaveLength(1);
+    expect(preview.matches[0].candidates[0].subpath).toBe('skills/lead-intelligence');
+    expect(preview.matches[0].candidates[0].confidence).toBe('high');
   });
 });

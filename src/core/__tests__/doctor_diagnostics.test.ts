@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HubStore } from '../store';
-import { inspectSkillDirLayout } from '../skill_validator';
+import { detectSkillStubReason, inspectSkillDirLayout } from '../skill_validator';
 import { AgentHubService } from '../service';
 
 const tempDirs: string[] = [];
@@ -134,6 +134,61 @@ describe('Directory hash stability & Skill layout inspection', () => {
       const cleared = svc.clearLogs();
       expect(cleared.deleted).toBeGreaterThanOrEqual(1);
       expect(svc.listLogs(20)).toHaveLength(0);
+    } finally {
+      svc.close();
+    }
+  });
+
+  it('5. detects OpenDesign catalog-only stubs, Japanese WIP stubs, and stray non-skill files in Doctor', async () => {
+    const root = mkTmp();
+    const svc = await AgentHubService.create({
+      hubRoot: path.join(root, 'hub'),
+      platformEnv: { homeDir: path.join(root, 'home'), platform: 'darwin' },
+    });
+    try {
+      const agent = svc.updateAgentControl({ agentId: 'claude-code', manageSkills: true, manageMcp: false });
+      const stubSrc = path.join(root, 'fal-stub');
+      fs.mkdirSync(stubSrc, { recursive: true });
+      fs.writeFileSync(
+        path.join(stubSrc, 'SKILL.md'),
+        '---\nname: fal-stub\ndescription: Stub\n---\nThis catalogue entry advertises the skill in OpenDesign.'
+      );
+      const jpSrc = path.join(root, 'jp-stub');
+      fs.mkdirSync(jpSrc, { recursive: true });
+      fs.writeFileSync(
+        path.join(jpSrc, 'SKILL.md'),
+        '---\nname: jp-stub\ndescription: 日本語翻訳：このファイルは jp-stub 用の日本語翻訳が必要です\n---\n'
+      );
+      const realSrc = path.join(root, 'real-skill');
+      fs.mkdirSync(realSrc, { recursive: true });
+      fs.writeFileSync(
+        path.join(realSrc, 'SKILL.md'),
+        '---\nname: real-skill\ndescription: Real working skill\n---\nFull instructions here.'
+      );
+
+      expect(detectSkillStubReason(stubSrc)).toContain('catalog-only');
+      expect(detectSkillStubReason(jpSrc)).toContain('翻译占位');
+      expect(detectSkillStubReason(realSrc)).toBeNull();
+
+      const s1 = await svc.installSkill({ sourceType: 'local', sourceUrl: stubSrc, slug: 'fal-stub', bindAgentIds: ['claude-code'], installDeps: false });
+      const s2 = await svc.installSkill({ sourceType: 'local', sourceUrl: jpSrc, slug: 'jp-stub', bindAgentIds: ['claude-code'], installDeps: false });
+      const s3 = await svc.installSkill({ sourceType: 'local', sourceUrl: realSrc, slug: 'real-skill', bindAgentIds: ['claude-code'], installDeps: false });
+
+      expect(s1.stubReason).toContain('catalog-only');
+      expect(s2.stubReason).toContain('翻译占位');
+      expect(s3.stubReason).toBeNull();
+
+      // Add a stray HTML file in managed agent skills directory
+      fs.writeFileSync(path.join(agent.effectiveSkillsPath!, 'guide.html'), '<html>notes</html>');
+
+      const report = await svc.runDoctor();
+      expect(report.issues.some((i) => i.category === 'skill_stub' && i.severity === 'warning' && i.title.includes('2 个'))).toBe(true);
+      expect(report.issues.some((i) => i.category === 'stray_files' && i.description.includes('guide.html'))).toBe(true);
+
+      // After batch unbinding stubs, Doctor downgrades stub alert to info (isolated)
+      await svc.distributeSkills({ operationId: 'iso', agentId: '__all__', skillIds: [s1.id, s2.id], mode: 'unbind' });
+      const afterReport = await svc.runDoctor();
+      expect(afterReport.issues.some((i) => i.category === 'skill_stub' && i.severity === 'info')).toBe(true);
     } finally {
       svc.close();
     }

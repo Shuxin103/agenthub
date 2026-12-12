@@ -76,13 +76,44 @@ function createWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const devOrigin = devUrl ? new URL(devUrl).origin : null;
+
+  // 禁止渲染进程新开不受控窗口；仅放行 http/https 外链交由系统浏览器打开
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  // 阻止意外跳转到外部网页，外链统一转交系统默认浏览器
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (devOrigin && targetUrl.startsWith(devOrigin)) return;
+    if (!devUrl && targetUrl.startsWith('file://')) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(targetUrl)) {
+      void shell.openExternal(targetUrl);
+    }
+  });
+
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {
+    mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+          ],
+        },
+      });
+    });
     mainWindow.loadFile(path.join(__dirname, '..', '..', 'dist', 'index.html'));
   }
 

@@ -17,6 +17,18 @@ export interface ToastItem {
   message: string;
 }
 
+export interface ConfirmDialogOptions {
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: 'danger' | 'default';
+}
+
+interface ActiveConfirmDialog extends ConfirmDialogOptions {
+  resolve: (confirmed: boolean) => void;
+}
+
 interface HubStoreState {
   initialized: boolean;
   activeTab: NavTab;
@@ -28,10 +40,13 @@ interface HubStoreState {
   doctor: DoctorReportDto | null;
   checkingUpdates: boolean;
   toasts: ToastItem[];
+  confirmDialog: ActiveConfirmDialog | null;
 
   setActiveTab: (tab: NavTab) => void;
   pushToast: (type: ToastItem['type'], message: string) => void;
   removeToast: (id: string) => void;
+  askConfirm: (options: ConfirmDialogOptions) => Promise<boolean>;
+  resolveConfirm: (confirmed: boolean) => void;
 
   bootstrap: () => Promise<void>;
   refreshAgents: () => Promise<void>;
@@ -55,6 +70,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
   doctor: null,
   checkingUpdates: false,
   toasts: [],
+  confirmDialog: null,
 
   setActiveTab: (tab) => set({ activeTab: tab }),
 
@@ -67,6 +83,20 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
   },
 
   removeToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+  askConfirm: (options) =>
+    new Promise<boolean>((resolve) => {
+      const prev = get().confirmDialog;
+      if (prev) prev.resolve(false);
+      set({ confirmDialog: { ...options, resolve } });
+    }),
+
+  resolveConfirm: (confirmed) => {
+    const current = get().confirmDialog;
+    if (!current) return;
+    set({ confirmDialog: null });
+    current.resolve(confirmed);
+  },
 
   bootstrap: async () => {
     const [settings, agents, skills, mcps, rules] = await Promise.all([
